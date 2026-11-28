@@ -19,3 +19,12 @@ Write tutorials for learning, how-to guides for tasks, reference for facts,
 and explanation for context. Check examples and claims against the relevant
 library's implementation and tests. The existing library READMEs remain the
 source of their detailed instructions.
+
+## Publishing
+
+The documentation workflow builds and tests the site for pull requests. After a
+successful build on `develop`, it uploads `site/` and deploys it to GitHub
+Pages; a manual run on `develop` can also deploy. In the repository's **Settings
+→ Pages**, set the build and deployment source to **GitHub Actions**. Deployment
+uses the `github-pages` environment and may require approval if that environment
+has protection rules.
