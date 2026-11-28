@@ -148,3 +148,9 @@ specs/
 .github/agents/
 .github/prompts/
 .agents/
+
+# Documentation build output
+.docs-build/
+.venv-docs/
+/site/
+docs/website/generated/

@@ -1,0 +1,7 @@
+# Reference
+
+The [library index](libraries.md) links to native API reference for
+each library. Doxygen XML is converted to Markdown and built by Zensical from headers and available Fortran
+source; coverage depends on source comments. The [AXIS Python reference](axis-python.md)
+is generated from Python source with mkdocstrings. Compiled Python bindings
+are described by the native reference and the AXIS library guide.

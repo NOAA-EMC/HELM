@@ -4,6 +4,10 @@ HELM is a modern, composable C++20 toolkit designed to modernize Earth System mo
 
 📖 **[Read the Full Project Charter & Architectural Vision here](docs/architecture/HELM_Project_Charter.md)**
 
+## Documentation
+
+Build the unified library guides and API references using the [documentation build instructions](docs/website/contributing.md).
+
 ## The HELM Ecosystem
 HELM is split into independent micro-libraries:
 * **DAGR:** (Tier 3) Directed Acyclic Graph Router (The Orchestrator)

@@ -1,0 +1,27 @@
+name: Documentation
+on:
+  pull_request:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-docs.txt
+      - run: sudo apt-get update && sudo apt-get install -y doxygen
+      - name: Install doxybook2
+        run: |
+          curl -fsSL -o /tmp/doxybook2.zip https://github.com/matusnovak/doxybook2/releases/download/v1.5.0/doxybook2-linux-amd64-v1.5.0.zip
+          echo "3fb90354b7ab3e8139a5606221865ff6aa0c53f2805e56088dcbd8185ebb5b41  /tmp/doxybook2.zip" | sha256sum -c -
+          unzip -q /tmp/doxybook2.zip -d /tmp/doxybook2
+          echo /tmp/doxybook2/bin >> "$GITHUB_PATH"
+      - run: python -m pip install -r requirements-docs.txt
+      - run: python scripts/build_docs.py
+      - run: python -m unittest discover -s tests/docs -v
