@@ -231,19 +231,22 @@ def render_member(member: ET.Element, filename: str, symbols: dict[str, Target])
     params = member.findall("param")
     if params:
         has_direction = any(
-            param_docs.get(clean_text(p.find("declname")) or clean_text(p.find("defname")), ("", ""))[0]
-            for p in params
+            param_docs.get(clean_text(p.find("declname")) or clean_text(p.find("defname")), ("", ""))[0] for p in params
         )
         if has_direction:
-            lines.extend([
-                "| Parameter | Intent / Dir | Type | Description |",
-                "| :--- | :--- | :--- | :--- |",
-            ])
+            lines.extend(
+                [
+                    "| Parameter | Intent / Dir | Type | Description |",
+                    "| :--- | :--- | :--- | :--- |",
+                ]
+            )
         else:
-            lines.extend([
-                "| Parameter | Type | Description |",
-                "| :--- | :--- | :--- |",
-            ])
+            lines.extend(
+                [
+                    "| Parameter | Type | Description |",
+                    "| :--- | :--- | :--- |",
+                ]
+            )
 
         for p in params:
             p_type = render_typed_text(p.find("type"), filename, symbols) or "—"
@@ -270,19 +273,19 @@ def render_member(member: ET.Element, filename: str, symbols: dict[str, Target])
 
     enum_values = member.findall("enumvalue")
     if enum_values:
-        lines.extend([
-            "| Enumerator | Value | Description |",
-            "| :--- | :--- | :--- |",
-        ])
+        lines.extend(
+            [
+                "| Enumerator | Value | Description |",
+                "| :--- | :--- | :--- |",
+            ]
+        )
         for value in enum_values:
             value_name = clean_text(value.find("name"))
             initializer = clean_text(value.find("initializer")).lstrip("= ")
             value_cell = f"`{initializer}`" if initializer else "—"
             description = render_inline(value.find("briefdescription"), filename, symbols) or "—"
             anchor = "enumvalue-" + re.sub(r"[^a-z0-9]+", "-", value_name.lower()).strip("-")
-            lines.append(
-                f'| <a id="{anchor}"></a>`{value_name}` | {value_cell} | {description} |'
-            )
+            lines.append(f'| <a id="{anchor}"></a>`{value_name}` | {value_cell} | {description} |')
         lines.append("")
 
     return lines
@@ -313,10 +316,7 @@ def member_label(member: ET.Element) -> str:
     """Return a concise summary label for a member."""
     name = clean_text(member.find("name"))
     if member.attrib.get("kind") in {"function", "signal", "slot"}:
-        params = [
-            clean_text(param.find("declname")) or clean_text(param.find("defname"))
-            for param in member.findall("param")
-        ]
+        params = [clean_text(param.find("declname")) or clean_text(param.find("defname")) for param in member.findall("param")]
         name = f"{name}({', '.join(param for param in params if param)})"
     return escape_inline(name).replace("|", "\\|")
 
@@ -342,33 +342,21 @@ def render_summary(compound: Compound, compounds: list[Compound], symbols: dict[
         namespaces = [
             item
             for item in compounds
-            if item.kind == "namespace"
-            and item.name.startswith(prefix)
-            and "::" not in item.name[len(prefix) :]
+            if item.kind == "namespace" and item.name.startswith(prefix) and "::" not in item.name[len(prefix) :]
         ]
-        types = [
-            item
-            for item in compounds
-            if item.kind in TYPE_KINDS and item.name.rsplit("::", 1)[0] == compound.name
-        ]
+        types = [item for item in compounds if item.kind in TYPE_KINDS and item.name.rsplit("::", 1)[0] == compound.name]
         if namespaces:
             sections.append(
                 (
                     "Namespaces",
-                    [
-                        (item.name, item.filename, compound_brief(item))
-                        for item in sorted(namespaces, key=lambda entry: entry.name)
-                    ],
+                    [(item.name, item.filename, compound_brief(item)) for item in sorted(namespaces, key=lambda entry: entry.name)],
                 )
             )
         if types:
             sections.append(
                 (
                     "Classes and Structs",
-                    [
-                        (item.name, item.filename, compound_brief(item))
-                        for item in sorted(types, key=lambda entry: entry.name)
-                    ],
+                    [(item.name, item.filename, compound_brief(item)) for item in sorted(types, key=lambda entry: entry.name)],
                 )
             )
 
@@ -463,7 +451,9 @@ def build_symbols(compounds: list[Compound]) -> tuple[dict[str, Target], dict[st
     return symbols, namespaces
 
 
-def write_compound(compound: Compound, out_dir: Path, compounds: list[Compound], symbols: dict[str, Target], namespaces: dict[str, Compound]) -> None:
+def write_compound(
+    compound: Compound, out_dir: Path, compounds: list[Compound], symbols: dict[str, Target], namespaces: dict[str, Compound]
+) -> None:
     """Write one compound page with links and namespace context."""
     lines = [
         "---",

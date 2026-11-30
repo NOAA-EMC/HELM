@@ -100,9 +100,10 @@ class ApiAnchors(unittest.TestCase):
                     for href, _ in load(index).links
                     if href
                     and not urlsplit(href).fragment
-                    and urlsplit(href).path.rstrip("/").rsplit("/", 1)[-1].startswith(
-                        ("class_", "struct_", "namespace_", "file_", "module_")
-                    )
+                    and urlsplit(href)
+                    .path.rstrip("/")
+                    .rsplit("/", 1)[-1]
+                    .startswith(("class_", "struct_", "namespace_", "file_", "module_"))
                 ]
                 self.assertTrue(links, library)
                 for link in links:
