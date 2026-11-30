@@ -1,2 +1,4 @@
 zensical==0.0.72
 mkdocstrings-python==2.0.3
+nanobind==3.1.0
+numpy==2.2.6

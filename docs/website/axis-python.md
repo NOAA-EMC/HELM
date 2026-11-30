@@ -1,6 +1,6 @@
 # AXIS Python API
 
-These pages are generated from the Python source. See the [AXIS guide](https://github.com/NOAA-EMC/HELM/blob/develop/libs/axis/README.md)
+These pages are generated from the Python source and the nanobind stub produced by the native AXIS build. See the [AXIS guide](https://github.com/NOAA-EMC/HELM/blob/develop/libs/axis/README.md)
 for installation, compiled bindings, and usage examples.
 
 ::: axis.regridder.Regridder
@@ -39,11 +39,12 @@ for installation, compiled bindings, and usage examples.
 
 ## Compiled bindings
 
-The exported extension provides, among others:
+The following reference is generated from the extension's type stub. The
+documentation build disables optional PROJ and NetCDF support; runtime
+capabilities depend on how your AXIS package was built. Many of these objects
+are also exported directly from `axis`.
 
-- `axis.make_regular_mesh(ni, nj, lon_start, lat_start, dlon, dlat)` creates a regular latitude–longitude mesh. `axis.detect_regular_grid(mesh)` reports detected dimensions and spacing.
-- `axis.Mesh` exposes `n_nodes` and `n_cells`. `axis.Matrix` represents generated native weights.
-- `axis.Method`, `axis.NormType`, `axis.UnmappedAction`, and `axis.LineType` select native options.
-
-
-`axis.Mesh`, `axis.Matrix`, the `make_*_mesh` functions, and native weight functions are exported by the compiled `axis.axis_py` extension. Their Python signatures are not generated on this page; see the [AXIS library guide](generated/axis/index.md) and [native API](generated/api/axis/index.md) for the available source documentation.
+::: axis.axis_py
+    options:
+      show_source: false
+      show_if_no_docstring: true

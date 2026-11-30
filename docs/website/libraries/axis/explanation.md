@@ -4,4 +4,4 @@ AXIS separates grid description, weight generation, and application. Generating 
 
 ## Where to go next
 
-The [tutorial](tutorial.md) walks through an existing test. Use the [how-to guide](how-to.md) for a concrete task and the [reference](reference.md) to look up interfaces. The [Library guide](../../generated/axis/index.md) describes the broader feature set and build requirements.
+The [tutorial](tutorial.md) provides a guided introduction. Use the [how-to guide](how-to.md) for a concrete task and the [reference](reference.md) to look up interfaces. The [Library guide](../../generated/axis/index.md) describes the broader feature set and build requirements.

@@ -30,6 +30,7 @@ Build the example with `AMIO_BUILD_EXAMPLES=ON`. From `libs/amio` in the contain
 cmake -S . -B build -DAMIO_BUILD_EXAMPLES=ON
 cmake --build build --target example_netcdf4_write_c
 amio_example_dir=$(mktemp -d)
+printf '%s\n' "$amio_example_dir"
 mkdir -p "$amio_example_dir/examples/manifests"
 cp examples/manifests/netcdf4_manifest.yaml "$amio_example_dir/examples/manifests/"
 amio_example_bin="$PWD/build/examples/example_netcdf4_write_c"
