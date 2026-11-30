@@ -51,45 +51,65 @@ def load(path):
 
 
 class ApiAnchors(unittest.TestCase):
-    def test_member_links_resolve_to_intended_sections(self):
+    def test_member_pages_keep_stable_anchors(self):
         cases = [
-            (
-                "axis/Classes/classaxis_1_1solver_1_1VerticalConservativeRegridder",
-                "VerticalConservativeNorm::DestinationMeasure",
-                "enum VerticalConservativeNorm",
-            ),
-            ("logs/Classes/classlogs_1_1Log__Record", "Severity_Level::FATAL", "enum Severity_Level"),
-            ("halo/Classes/classhalo_1_1Environment", "detail::Serialized_MPI_Guard", "friend detail::Serialized_MPI_Guard"),
-            ("tick/Classes/classtick_1_1Duration", "operator*", "function operator*"),
+            ("axis/class_axis_solver_verticalconservativeregridder", {"field", "mask"}),
+            ("logs/class_logs_log_record", {"severity", "operator"}),
+            ("halo/class_halo_environment", {"detailserialized_mpi_guard"}),
+            ("tick/class_tick_duration", {"nanos", "operator-"}),
         ]
-        for source, label, expected in cases:
-            with self.subTest(source=source, label=label):
-                path = SITE / "generated/api" / source / "index.html"
-                links = [href for href, text in load(path).links if text.strip() == label and urlsplit(href).fragment]
-                self.assertTrue(links, (source, label))
-                parsed = urlsplit(links[0])
-                target = (path.parent / unquote(parsed.path)).resolve() if parsed.path else path
-                if target.is_dir():
-                    target /= "index.html"
-                target_page = load(target)
-                fragment = unquote(parsed.fragment)
-                if fragment.startswith("enumvalue-"):
-                    self.assertIn(fragment, target_page.ids)
-                    self.assertIn(expected, " ".join(target_page.anchors.values()))
-                else:
-                    self.assertIn(expected, target_page.anchors[fragment])
+        for source, anchors in cases:
+            with self.subTest(source=source):
+                page = load(SITE / "generated/api" / source / "index.html")
+                self.assertFalse(anchors - page.ids, source)
 
-    def test_enum_value_links_land_on_value_rows(self):
-        source = SITE / "generated/api/logs/Classes/classlogs_1_1Log__Record/index.html"
-        links = [href for href, text in load(source).links if text.strip() == "Severity_Level::FATAL"]
-        self.assertTrue(links)
-        for link in links:
-            parsed = urlsplit(link)
-            self.assertEqual(parsed.fragment, "enumvalue-fatal")
-            target = (source.parent / unquote(parsed.path)).resolve()
-            if target.is_dir():
-                target /= "index.html"
-            self.assertIn(parsed.fragment, load(target).ids)
+    def test_enum_values_have_stable_anchors(self):
+        page = load(SITE / "generated/api/logs/namespace_logs/index.html")
+        for value in ("debug", "info", "warning", "error", "fatal"):
+            with self.subTest(value=value):
+                self.assertIn(f"enumvalue-{value}", page.ids)
+
+    def test_index_groups_api_sections(self):
+        page = load(SITE / "generated/api/axis/index.html")
+        headings = {value.rstrip("¶") for value in page.anchors.values()}
+        for expected in ("Namespaces", "Classes and Structs", "Files"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, headings)
+
+    def test_class_pages_include_api_summary_tables(self):
+        page = load(SITE / "generated/api/axis/class_axis_solver_weightgenerator/index.html")
+        headings = {value.rstrip("¶") for value in page.anchors.values()}
+        self.assertIn("API summary", headings)
+        self.assertIn("Methods", headings)
+        self.assertIn("Methods details", headings)
+        links = {text.strip(): href for href, text in page.links}
+        self.assertIn("generate(src_mesh, dst_mesh, config)", links)
+
+    def test_namespace_pages_aggregate_owned_types(self):
+        page = load(SITE / "generated/api/axis/namespace_axis_solver/index.html")
+        links = {text.strip(): href for href, text in page.links}
+        self.assertIn("axis::solver::WeightGenerator", links)
+        self.assertIn("WeightGenerator", links)
+
+    def test_native_api_indexes_link_generated_pages(self):
+        for library in ("amio", "axis", "blend", "conf", "dagr", "halo", "logs", "span", "tick"):
+            with self.subTest(library=library):
+                index = SITE / "generated/api" / library / "index.html"
+                links = [
+                    href
+                    for href, _ in load(index).links
+                    if href
+                    and not urlsplit(href).fragment
+                    and urlsplit(href).path.rstrip("/").rsplit("/", 1)[-1].startswith(
+                        ("class_", "struct_", "namespace_", "file_", "module_")
+                    )
+                ]
+                self.assertTrue(links, library)
+                for link in links:
+                    target = (index.parent / unquote(urlsplit(link).path)).resolve()
+                    if target.is_dir():
+                        target /= "index.html"
+                    self.assertTrue(target.is_file(), (library, link))
 
 
 if __name__ == "__main__":

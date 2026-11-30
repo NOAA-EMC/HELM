@@ -59,6 +59,15 @@ class SiteLinks(unittest.TestCase):
                 sections = next(item[library.upper()] for item in library_nav if library.upper() in item)
                 self.assertIn({"Native API": f"generated/api/{library}/index.md"}, sections)
 
+    def test_omd_banner_appears_on_every_page(self):
+        pages = list(SITE.rglob("*.html"))
+        self.assertTrue(pages, "Build the site before checking its banner")
+        for page in pages:
+            with self.subTest(page=page.relative_to(SITE)):
+                content = page.read_text(encoding="utf-8")
+                self.assertIn("homepage-hero-brand-container", content)
+                self.assertIn("NWS Office of Modeling and Development (OMD)", content)
+
     def test_all_rendered_pages_have_valid_local_links(self):
         root = SITE.resolve()
         config = tomllib.loads((root.parent / "zensical.toml").read_text(encoding="utf-8"))

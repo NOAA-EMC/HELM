@@ -1,8 +1,8 @@
 # Build and maintain the documentation
 
 Install Python 3.11 or newer with development headers, CMake 3.21 or newer,
-a C++20 compiler, MPI development headers and libraries, Doxygen, and
-doxybook2 1.5.0. AXIS also needs Kokkos, KokkosKernels, and ArborX; its CMake
+a C++20 compiler, MPI development headers and libraries, and Doxygen.
+AXIS also needs Kokkos, KokkosKernels, and ArborX; its CMake
 configuration fetches them if they are not installed, which requires network
 access. From the repository root:
 
@@ -30,8 +30,10 @@ support; those features depend on the AXIS build used by your application.
 Open `site/index.html` through a local HTTP server, for example
 `python -m http.server --directory site`. Rebuild after source changes.
 The build writes generated files to `site/` and `.docs-build/`; neither is
-source material. The native API uses Doxygen XML converted to Markdown by doxybook2 and rendered
-by Zensical. Install the [doxybook2 1.5.0 release](https://github.com/matusnovak/doxybook2/releases/tag/v1.5.0) for your platform and make `doxybook2` available on `PATH`. Python API pages use Zensical's mkdocstrings compatibility support and the generated AXIS stub.
+source material. The native API uses Doxygen XML converted to Markdown by
+[`scripts/doxygen_xml_to_md.py`](https://github.com/NOAA-EMC/HELM/blob/develop/scripts/doxygen_xml_to_md.py)
+and rendered by Zensical. Python API pages use Zensical's mkdocstrings
+compatibility support and the generated AXIS stub.
 
 Write tutorials for learning, how-to guides for tasks, reference for facts,
 and explanation for context. Check examples and claims against the relevant

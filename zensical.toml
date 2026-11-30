@@ -5,6 +5,7 @@ site_url = "https://noaa-emc.github.io/HELM/"
 repo_url = "https://github.com/NOAA-EMC/HELM"
 docs_dir = "docs/website"
 site_dir = "site"
+extra_css = ["assets/stylesheets/extra.css"]
 nav = [
   { "Home" = "index.md" },
   { "Tutorials" = "tutorials.md" },
@@ -25,6 +26,9 @@ nav = [
   { "Reference" = ["reference.md", { "AXIS Python" = "axis-python.md" }] },
   { "Contributing to docs" = "contributing.md" },
 ]
+
+[project.theme]
+custom_dir = "overrides"
 
 [project.plugins.mkdocstrings.handlers.python]
 paths = [".docs-build/axis-python"]
