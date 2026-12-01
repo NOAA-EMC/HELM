@@ -84,17 +84,10 @@ function(logs_add_unit_test)
             NAME ${ARG_NAME}
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${LOGS_MPI_TEST_NUMPROCS}
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${ARG_NAME}> ${MPIEXEC_POSTFLAGS}
-            PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS MPI
+            PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS MPI;unit
         )
-        # gtest_discover_tests(
-        #   ${ARG_NAME}
-        #   PROPERTIES
-        #     PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}"
-        #     LABELS MPI
-        # )
     else()
-        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
-        # gtest_discover_tests(${ARG_NAME} PROPERTIES PROCESSORS 1)
+        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME} LABELS unit)
     endif()
 endfunction()
 
@@ -128,17 +121,10 @@ function(logs_add_property_test)
             NAME ${ARG_NAME}
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${LOGS_MPI_TEST_NUMPROCS}
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${ARG_NAME}> ${MPIEXEC_POSTFLAGS}
-            PROPERTIES PROCESSORS ${LOGS_MPI_TEST_NUMPROCS} LABELS MPI;PROPERTY
+            PROPERTIES PROCESSORS ${LOGS_MPI_TEST_NUMPROCS} LABELS MPI;property
         )
-        # gtest_discover_tests(
-        #   ${ARG_NAME}
-        #   PROPERTIES
-        #     PROCESSORS ${LOGS_MPI_TEST_NUMPROCS}
-        #     LABELS MPI;PROPERTY
-        # )
     else()
-        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
-        # gtest_discover_tests(${ARG_NAME} PROPERTIES PROCESSORS 1 LABELS PROPERTY)
+        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME} LABELS property)
     endif()
 endfunction()
 
