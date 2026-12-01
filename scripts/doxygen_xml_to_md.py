@@ -90,7 +90,8 @@ def render_typed_text(elem: ET.Element | None, filename: str, symbols: dict[str,
     def text(value: str | None) -> str:
         if not value:
             return ""
-        return f"`{escape_inline(value).replace('|', '\\|')}`"
+        escaped = escape_inline(value).replace("|", "\\|")
+        return f"`{escaped}`"
 
     parts = [text(elem.text)]
     for child in elem:
