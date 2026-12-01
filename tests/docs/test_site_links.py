@@ -29,7 +29,7 @@ class Links(HTMLParser):
 class SiteLinks(unittest.TestCase):
     def test_axis_python_reference_includes_compiled_bindings(self):
         page = Links()
-        content = (SITE / "axis-python" / "index.html").read_text(encoding="utf-8")
+        content = (SITE / "axis" / "python" / "index.html").read_text(encoding="utf-8")
         page.feed(content)
         self.assertIn("axis.axis_py.make_regular_mesh", page.ids)
         self.assertIn("axis.axis_py.Mesh", page.ids)

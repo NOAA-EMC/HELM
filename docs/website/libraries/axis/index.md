@@ -26,4 +26,4 @@ For prerequisites, build options, and integration details, see the [AXIS install
 ## API
 
 - [Native API reference](../../generated/api/axis/index.md) — generated from public source declarations and comments.
-- [Python API reference](../../axis-python.md) — generated from the Python source.
+- [Python API reference](../../axis/python/index.md) — generated from the Python source.

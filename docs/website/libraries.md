@@ -13,7 +13,7 @@
 | [TICK](libraries/tick/index.md) | Time and calendar management | [TICK README](generated/tick/index.md) | [TICK](generated/api/tick/index.md) |
 
 BLEND and CONF are present in the repository even though the top-level README
-currently lists seven libraries. The [AXIS Python reference](axis-python.md)
+currently lists seven libraries. The [AXIS Python reference](axis/python/index.md)
 documents Python source separately from the native reference.
 
 Each library section contains a tutorial, how-to guide, reference, and explanation. Select a library name to explore its documentation.

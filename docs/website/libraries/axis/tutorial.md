@@ -28,4 +28,4 @@ Expected output:
 True 10 5
 ```
 
-The arguments describe the number of cells and regular coordinate spacing in longitude and latitude. This example inspects a mesh; it does not generate interpolation weights or establish that a particular regridding method is appropriate. See the [how-to](how-to.md) for applying regridding and the [Python reference](../../axis-python.md) for available interfaces. When finished, run `deactivate` to leave the environment.
+The arguments describe the number of cells and regular coordinate spacing in longitude and latitude. This example inspects a mesh; it does not generate interpolation weights or establish that a particular regridding method is appropriate. See the [how-to](how-to.md) for applying regridding and the [Python reference](../../axis/python/index.md) for available interfaces. When finished, run `deactivate` to leave the environment.

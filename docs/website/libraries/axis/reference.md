@@ -1,6 +1,6 @@
 # AXIS reference
 
-C++ headers: `include/axis/`; Fortran module: `fortran/axis_mod.f90`; Python: [AXIS Python API](../../axis-python.md).
+C++ headers: `include/axis/`; Fortran module: `fortran/axis_mod.f90`; Python: [AXIS Python API](../../axis/python/index.md).
 
 - [Generated AXIS native API](../../generated/api/axis/index.md) — declarations and source comments extracted by Doxygen.
 - [Library guide](../../generated/axis/index.md) — prerequisites, build options, and usage notes.
