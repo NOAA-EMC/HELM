@@ -17,6 +17,7 @@
 ///   Validates: Requirements 5.6, 9.5
 ///   Non-FATAL operations never invoke MPI_Abort or std::exit.
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <rapidcheck.h>
 #include <rapidcheck/gtest.h>
@@ -25,6 +26,7 @@
 #include <chrono>
 #include <logs/logger.hpp>
 #include <logs/severity.hpp>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,18 +71,29 @@ TEST(SynchronizedAbort, FatalFormatAndFlushPrecedeAbort_MultipleSinks) {
     // We use stderr as the sink (no communicator path), and verify the message
     // appears in stderr output.
     const std::string marker = "PROPERTY19_MULTI_SINK_MARKER";
+    logs::testing::In_Memory_Sink stream_messages;
+    std::ostringstream combined_messages;
 
     EXPECT_EXIT(
         {
             logs::Logger logger;
-            // Add a Sink wrapping stderr explicitly (doubles the output to stderr).
+            // Add a Sink wrapping stderr explicitly (rather than the usual implicit one).
             logs::Sink stderr_sink(std::cerr);
             logger.add_sink(stderr_sink);
+            logger.add_sink(stream_messages.sink());
+            logs::Sink third_sink(combined_messages);
+            logger.add_sink(third_sink);
             logger.log(logs::Severity_Level::FATAL, marker);
             std::_Exit(1);
         },
         ::testing::ExitedWithCode(logs::ABORT_EXIT_CODE), marker)
         << "FATAL message must be dispatched to all configured sinks before abort";
+
+    EXPECT_NE(combined_messages.str(), std::string(""));
+    EXPECT_THAT(combined_messages.str(), ::testing::ContainsRegex(marker));
+
+    ASSERT_EQ(stream_messages.count(), 1) << "FATAL message should go to second sink as well";
+    EXPECT_THAT(stream_messages.entries()[0], ::testing::ContainsRegex(marker));
 }
 
 RC_GTEST_PROP(SynchronizedAbort, FatalFormatAndFlushPrecedeAbort_RandomMessage, ()) {
