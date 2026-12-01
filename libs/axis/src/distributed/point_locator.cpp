@@ -25,14 +25,11 @@ void unique_ids(const halo::Communicator &comm, std::span<const index_t> ids, co
             auto recv = halo::bounded_peer_exchange<long long>(comm, send, dst, src, chunk);
             bool valid = true;
             for (auto id : recv) {
-                if (directory.size() >= opts.max_import_bytes / 64) {
+                if (directory.size() >= opts.max_import_bytes / 64 || !directory.insert(id).second) {
                     valid = false;
                     break;
                 }
-                valid = directory.insert(id).second && valid;
             }
-            // Conservative estimated hash-node/bucket overhead, not an RSS bound.
-            valid = valid && directory.size() <= opts.max_import_bytes / 64;
             halo::collective_require(comm, valid, "point locator: duplicate global ID or directory budget exceeded");
         }
     }

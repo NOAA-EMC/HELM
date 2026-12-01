@@ -20,15 +20,11 @@ _atexit_registered = False
 
 
 class PointLocationStatus(IntEnum):
-    """Containment result for a point."""
+    """Containment result for a point, matching the C++ enum spelling."""
 
-    UNMAPPED = 0
-    INTERIOR = 1
-    BOUNDARY = 2
-    # Match the spelling used by the C++ enum and other AXIS enums.
-    Unmapped = UNMAPPED
-    Interior = INTERIOR
-    Boundary = BOUNDARY
+    Unmapped = 0
+    Interior = 1
+    Boundary = 2
 
 
 @dataclass(frozen=True)
@@ -224,7 +220,8 @@ def _canonical_points(coordinates: np.ndarray, coordinate_system: Any) -> np.nda
     if np.any(np.abs(latitude) > np.pi / 2):
         raise ValueError("point locator: invalid point latitude")
     longitude = np.remainder(longitude, 2 * np.pi)
-    cos_latitude = np.cos(latitude)
+    # Match the native sphere() canonical form so polar points ignore longitude.
+    cos_latitude = np.where(np.abs(latitude) == np.pi / 2, 0.0, np.cos(latitude))
     return np.column_stack((cos_latitude * np.cos(longitude), cos_latitude * np.sin(longitude), np.sin(latitude)))
 
 
@@ -295,15 +292,15 @@ def _worker_locate(
     key = (token, partition_id)
     locator = _WORKER_LOCATORS.get(key)
     if locator is None and storage is not None:
-        from distributed import get_client
+        from distributed import worker_client
 
-        client = get_client()
-        if not client.run_on_scheduler(_storage_lifetime, token):
-            raise RuntimeError("DistributedPointLocator is closed")
-        _initialize_storage_locator(token, partition_id, storage)
-        if not client.run_on_scheduler(_storage_lifetime, token):
-            _WORKER_LOCATORS.pop(key, None)
-            raise RuntimeError("DistributedPointLocator is closed")
+        with worker_client() as client:
+            if not client.run_on_scheduler(_storage_lifetime, token):
+                raise RuntimeError("DistributedPointLocator is closed")
+            _initialize_storage_locator(token, partition_id, storage)
+            if not client.run_on_scheduler(_storage_lifetime, token):
+                _WORKER_LOCATORS.pop(key, None)
+                raise RuntimeError("DistributedPointLocator is closed")
         locator = _WORKER_LOCATORS[key]
     if locator is None:
         raise RuntimeError(f"point locator worker cache is missing partition {partition_id}")
@@ -340,7 +337,7 @@ def _query_chunk(
     canonical = _canonical_points(coords, system)
 
     cell_ids = np.full(ids.size, -1, dtype=np.int64)
-    statuses = np.full(ids.size, int(PointLocationStatus.UNMAPPED), dtype=np.int32)
+    statuses = np.full(ids.size, int(PointLocationStatus.Unmapped), dtype=np.int32)
     owner_partitions = np.full(ids.size, -1, dtype=np.int64)
     owner_local_indices = np.full(ids.size, -1, dtype=np.int64)
     if ids.size == 0:
@@ -425,6 +422,22 @@ class PointLocator:
 _live_distributed_locators: weakref.WeakSet = weakref.WeakSet()
 
 
+def _dask_client(client: Any) -> Any:
+    """Return an explicit or active Dask client with consistent error messages."""
+    try:
+        import distributed
+    except ImportError as exc:
+        raise RuntimeError("DistributedPointLocator requires the optional 'distributed' dependency") from exc
+    if client is None:
+        try:
+            client = distributed.get_client()
+        except (ValueError, RuntimeError) as exc:
+            raise RuntimeError("DistributedPointLocator requires an active distributed.Client") from exc
+    if not isinstance(client, distributed.Client):
+        raise ValueError("client must be a distributed.Client")
+    return client
+
+
 def _close_distributed_locators() -> None:
     for locator in list(_live_distributed_locators):
         locator.close()
@@ -448,18 +461,7 @@ class DistributedPointLocator:
         tolerance: float = 1e-10,
         query_batch_size: int = 128,
     ) -> None:
-        try:
-            import distributed
-        except ImportError as exc:
-            raise RuntimeError("DistributedPointLocator requires the optional 'distributed' dependency") from exc
-
-        if client is None:
-            try:
-                client = distributed.get_client()
-            except (ValueError, RuntimeError) as exc:
-                raise RuntimeError("DistributedPointLocator requires an active distributed.Client") from exc
-        if not isinstance(client, distributed.Client):
-            raise ValueError("client must be a distributed.Client")
+        client = _dask_client(client)
         if not isinstance(mesh, axis_py.Mesh):
             raise ValueError("mesh must be an axis.Mesh")
 
@@ -537,11 +539,7 @@ class DistributedPointLocator:
         Each loader returns a geometry dict and a stable cell ID array. The
         dict contains node_coords, conn_offsets and conn_indices.
         """
-        from distributed import Client, get_client
-
-        client = get_client() if client is None else client
-        if not isinstance(client, Client):
-            raise ValueError("client must be a distributed.Client")
+        client = _dask_client(client)
         if not isinstance(coordinate_system, axis_py.CoordinateSystem) or not isinstance(boundary_model, axis_py.BoundaryModel):
             raise ValueError("a supported coordinate system and boundary model are required")
         loaders = tuple(loaders)

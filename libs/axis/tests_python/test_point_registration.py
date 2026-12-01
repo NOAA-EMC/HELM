@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+import functools
+
 import axis
 import numpy as np
 import pytest
+
+
+def _load_shard(path):
+    with np.load(path) as data:
+        return {k: data[k] for k in ("node_coords", "conn_offsets", "conn_indices")}, data["cell_ids"]
 
 
 def test_registration_round_trip_and_remap(tmp_path):
@@ -33,6 +40,17 @@ def test_direct_grid_indices():
     np.testing.assert_array_equal(axis.index_cubed_sphere(points, basis, [-1, 0, 1], [-1, 0, 1]), [2, 5, 19])
 
 
+def test_periodic_latlon_keeps_points_near_the_seam():
+    rows = axis.index_latlon_grid(
+        [[-1e-17, 0.0], [360.0 - 5e-12, 0.0]],
+        [0.0, 180.0, 360.0 - 1e-11],
+        [-90.0, 90.0],
+        periodic=True,
+    )
+
+    assert np.all(rows >= 0)
+
+
 def test_worker_shards_recover_after_cache_loss(tmp_path):
     from axis.point_locator import _release_worker_locators
 
@@ -46,12 +64,12 @@ def test_worker_shards_recover_after_cache_loss(tmp_path):
         conn_indices=np.arange(4),
         cell_ids=np.array([10]),
     )
+    load = functools.partial(_load_shard, path)
 
-    def load():
-        with np.load(path) as data:
-            return {k: data[k] for k in ("node_coords", "conn_offsets", "conn_indices")}, data["cell_ids"]
-
-    with distributed.Client(n_workers=2, threads_per_worker=1, processes=False, dashboard_address=None) as client:
+    cluster = distributed.LocalCluster(n_workers=2, threads_per_worker=1, processes=True, dashboard_address=None)
+    client = distributed.Client(cluster)
+    try:
+        client.wait_for_workers(2)
         with axis.DistributedPointLocator.from_shards(
             [load],
             coordinate_system=axis.CoordinateSystem.Cartesian3D,
@@ -71,3 +89,6 @@ def test_worker_shards_recover_after_cache_loss(tmp_path):
                 boundary_model=axis.BoundaryModel.CartesianStraight,
                 client=client,
             )
+    finally:
+        client.close()
+        cluster.close()

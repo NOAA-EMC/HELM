@@ -109,10 +109,14 @@ def index_latlon_grid(coordinates: Any, longitude_edges: Any, latitude_edges: An
         raise ValueError("invalid longitude or latitude edges")
     lon, lat = points.T
     if periodic:
-        if not np.isclose(lon_edges[-1] - lon_edges[0], 360, atol=1e-10, rtol=0):
+        span = lon_edges[-1] - lon_edges[0]
+        if not np.isclose(span, 360, atol=1e-10, rtol=0):
             raise ValueError("periodic longitude edges must span 360 degrees")
-        lon = (lon - lon_edges[0]) % 360 + lon_edges[0]
-    valid = (lon >= lon_edges[0]) & (lon <= lon_edges[-1]) & (lat >= lat_edges[0]) & (lat <= lat_edges[-1])
+        lon = (lon - lon_edges[0]) % span + lon_edges[0]
+        lon = np.where(lon >= lon_edges[-1], lon_edges[0], lon)
+        valid = (lat >= lat_edges[0]) & (lat <= lat_edges[-1])
+    else:
+        valid = (lon >= lon_edges[0]) & (lon <= lon_edges[-1]) & (lat >= lat_edges[0]) & (lat <= lat_edges[-1])
     rows = _bins(lat_edges, lat) * (len(lon_edges) - 1) + _bins(lon_edges, lon)
     return np.where(valid, rows, -1)
 

@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace {
+namespace axis::python_detail {
 template <class T>
 nb::ndarray<nb::numpy, T> point_result_array(const std::vector<T> &values) {
     auto *data = new T[values.size()];
@@ -23,8 +23,8 @@ nb::ndarray<nb::numpy, T> point_result_array(const std::vector<T> &values) {
     return nb::ndarray<nb::numpy, T>(data, {values.size()}, std::move(owner));
 }
 
-axis::solver::PointLocationOptions point_options(double tolerance, std::size_t max_import_bytes, std::size_t max_message_bytes,
-                                                 std::size_t query_batch_size) {
+inline axis::solver::PointLocationOptions point_options(double tolerance, std::size_t max_import_bytes, std::size_t max_message_bytes,
+                                                        std::size_t query_batch_size) {
     axis::solver::PointLocationOptions options;
     options.tolerance = tolerance;
     options.max_import_bytes = max_import_bytes;
@@ -33,7 +33,7 @@ axis::solver::PointLocationOptions point_options(double tolerance, std::size_t m
     return options;
 }
 
-nb::dict point_results(const std::vector<axis::solver::PointLocation> &results) {
+inline nb::dict point_results(const std::vector<axis::solver::PointLocation> &results) {
     std::vector<axis::index_t> point_ids, cell_ids, owner_local_indices;
     std::vector<int> owner_ranks, status;
     point_ids.reserve(results.size());
@@ -57,7 +57,7 @@ nb::dict point_results(const std::vector<axis::solver::PointLocation> &results) 
     return output;
 }
 
-nb::ndarray<nb::numpy, double> mesh_cell_centroids(const HostMesh &mesh) {
+inline nb::ndarray<nb::numpy, double> mesh_cell_centroids(const HostMesh &mesh) {
     const auto nodes = mesh.node_coords();
     const auto offsets = mesh.conn_offsets();
     const auto indices = mesh.conn_indices();
@@ -113,7 +113,7 @@ nb::ndarray<nb::numpy, double> mesh_cell_centroids(const HostMesh &mesh) {
     return nb::ndarray<nb::numpy, double>(data, 2, shape, std::move(owner));
 }
 
-nb::dict mesh_extract_cells(const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_rows) {
+inline nb::dict mesh_extract_cells(const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_rows) {
     const auto nodes = mesh.node_coords();
     const auto offsets = mesh.conn_offsets();
     const auto indices = mesh.conn_indices();
@@ -161,19 +161,20 @@ nb::dict mesh_extract_cells(const HostMesh &mesh, nb::ndarray<nb::numpy, const a
     return result;
 }
 
-axis::solver::PointSetView point_set_view(nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> ids,
-                                          nb::ndarray<nb::numpy, const double, nb::ndim<2>> coordinates,
-                                          axis::topology::CoordinateSystem coordinate_system) {
+inline axis::solver::PointSetView point_set_view(nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> ids,
+                                                 nb::ndarray<nb::numpy, const double, nb::ndim<2>> coordinates,
+                                                 axis::topology::CoordinateSystem coordinate_system) {
+    if (ids.shape(0) > 1 && ids.stride(0) != 1) throw std::invalid_argument("point locator: point IDs must be contiguous");
     if (coordinates.shape(1) != 2 && coordinates.shape(1) != 3) throw std::invalid_argument("point locator: coordinates must have 2 or 3 columns");
     if (coordinates.shape(0) > 1 && coordinates.stride(0) != 1) throw std::invalid_argument("point locator: coordinates must be Fortran contiguous");
-    if (coordinates.shape(0) > 1 && coordinates.stride(1) != static_cast<std::int64_t>(coordinates.shape(0)))
+    if (coordinates.shape(0) > 0 && coordinates.stride(1) != static_cast<std::int64_t>(coordinates.shape(0)))
         throw std::invalid_argument("point locator: coordinates must be Fortran contiguous");
     return {{ids.data(), ids.shape(0)},
             axis::field_view<const double, 2>(coordinates.data(), coordinates.shape(0), coordinates.shape(1)),
             coordinate_system};
 }
 
-}  // namespace
+}  // namespace axis::python_detail
 
 inline void bind_point_locator(nb::module_ &m) {
     nb::class_<axis::solver::PointLocator>(m, "_PointLocator")
@@ -182,7 +183,8 @@ inline void bind_point_locator(nb::module_ &m) {
             [](axis::solver::PointLocator *self, const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_ids,
                double tolerance, std::size_t max_import_bytes, std::size_t max_message_bytes, std::size_t query_batch_size) {
                 ensure_kokkos();
-                auto options = point_options(tolerance, max_import_bytes, max_message_bytes, query_batch_size);
+                auto options = axis::python_detail::point_options(tolerance, max_import_bytes, max_message_bytes, query_batch_size);
+                if (cell_ids.shape(0) > 1 && cell_ids.stride(0) != 1) throw std::invalid_argument("point locator: cell IDs must be contiguous");
                 new (self) axis::solver::PointLocator(mesh, {cell_ids.data(), cell_ids.shape(0)}, options);
             },
             "mesh"_a, "cell_ids"_a, "tolerance"_a, "max_import_bytes"_a, "max_message_bytes"_a, "query_batch_size"_a)
@@ -190,27 +192,27 @@ inline void bind_point_locator(nb::module_ &m) {
             "locate",
             [](const axis::solver::PointLocator &locator, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> point_ids,
                nb::ndarray<nb::numpy, const double, nb::ndim<2>> coordinates, axis::topology::CoordinateSystem coordinate_system) {
-                auto points = point_set_view(point_ids, coordinates, coordinate_system);
-                return point_results(locator.locate(points));
+                auto points = axis::python_detail::point_set_view(point_ids, coordinates, coordinate_system);
+                return axis::python_detail::point_results(locator.locate(points));
             },
             "point_ids"_a, "coordinates"_a, "coordinate_system"_a)
         .def("bounds", [](const axis::solver::PointLocator &locator) {
             const auto bounds = locator.bounds();
-            return point_result_array(std::vector<double>(bounds.begin(), bounds.end()));
+            return axis::python_detail::point_result_array(std::vector<double>(bounds.begin(), bounds.end()));
         });
 
     m.def(
         "_mesh_cell_centroids",
         [](const HostMesh &mesh) {
             ensure_kokkos();
-            return mesh_cell_centroids(mesh);
+            return axis::python_detail::mesh_cell_centroids(mesh);
         },
         "mesh"_a);
     m.def(
         "_mesh_extract_cells",
         [](const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_rows) {
             ensure_kokkos();
-            return mesh_extract_cells(mesh, cell_rows);
+            return axis::python_detail::mesh_extract_cells(mesh, cell_rows);
         },
         "mesh"_a, "cell_rows"_a);
 }

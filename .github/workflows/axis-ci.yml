@@ -134,7 +134,7 @@ jobs:
           docker compose exec -T helm-dev bash -lc '
             set -e
             cd libs/axis
-            uv sync --no-managed-python --all-groups --extra distributed --verbose
+            uv sync --no-managed-python --all-groups --extra distributed --extra nearest --verbose
             uv run pytest -v -ra
             uv run mypy
           '

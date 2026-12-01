@@ -114,31 +114,35 @@ struct PointLocator::Impl {
     double tol;
     std::size_t batch_size;
     std::array<double, 6> box{INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
-    PointLocationStatus contains(const Cell &c, V p) const {
-        bool boundary = false;
+    PointLocationStatus contains_constant_latitude(const Cell &c, V p) const {
         const double effective_tolerance = tol + c.roundoff;
-        if (model == BoundaryModel::ConstantLatitude) {
-            // atan2 retains polar latitude when sin(latitude) rounds to 1.
-            double lat = std::atan2(p[2], std::hypot(p[0], p[1]));
-            // Unit meridian normals measure angular distance, not longitude
-            // coordinate separation (which is singular at the poles).
-            double west = -std::sin(c.lon0) * p[0] + std::cos(c.lon0) * p[1];
-            double east = std::sin(c.lon1) * p[0] - std::cos(c.lon1) * p[1];
-            double threshold = std::sin(tol) + c.roundoff;
-            if (lat < c.lat0 - effective_tolerance || lat > c.lat1 + effective_tolerance || west < -threshold || east < -threshold)
-                return PointLocationStatus::Unmapped;
-            boundary = std::abs(lat - c.lat0) <= effective_tolerance || std::abs(lat - c.lat1) <= effective_tolerance ||
-                       std::abs(west) <= threshold || std::abs(east) <= threshold;
-        } else {
-            if (!is_sphere && std::abs(dot(c.plane, sub(p, c.vertices[0]))) > effective_tolerance) return PointLocationStatus::Unmapped;
-            double threshold = is_sphere ? std::sin(tol) + c.roundoff : effective_tolerance;
-            for (size_t i = 0; i < c.normals.size(); ++i) {
-                double d = dot(c.normals[i], is_sphere ? p : sub(p, c.vertices[i]));
-                if (d < -threshold) return PointLocationStatus::Unmapped;
-                boundary = boundary || std::abs(d) <= threshold;
-            }
+        // atan2 retains polar latitude when sin(latitude) rounds to 1.
+        double lat = std::atan2(p[2], std::hypot(p[0], p[1]));
+        // Unit meridian normals measure angular distance, not longitude
+        // coordinate separation (which is singular at the poles).
+        double west = -std::sin(c.lon0) * p[0] + std::cos(c.lon0) * p[1];
+        double east = std::sin(c.lon1) * p[0] - std::cos(c.lon1) * p[1];
+        double threshold = std::sin(tol) + c.roundoff;
+        if (lat < c.lat0 - effective_tolerance || lat > c.lat1 + effective_tolerance || west < -threshold || east < -threshold)
+            return PointLocationStatus::Unmapped;
+        const bool boundary = std::abs(lat - c.lat0) <= effective_tolerance || std::abs(lat - c.lat1) <= effective_tolerance ||
+                              std::abs(west) <= threshold || std::abs(east) <= threshold;
+        return boundary ? PointLocationStatus::Boundary : PointLocationStatus::Interior;
+    }
+    PointLocationStatus contains_polygon(const Cell &c, V p) const {
+        const double effective_tolerance = tol + c.roundoff;
+        if (!is_sphere && std::abs(dot(c.plane, sub(p, c.vertices[0]))) > effective_tolerance) return PointLocationStatus::Unmapped;
+        double threshold = is_sphere ? std::sin(tol) + c.roundoff : effective_tolerance;
+        bool boundary = false;
+        for (size_t i = 0; i < c.normals.size(); ++i) {
+            double d = dot(c.normals[i], is_sphere ? p : sub(p, c.vertices[i]));
+            if (d < -threshold) return PointLocationStatus::Unmapped;
+            boundary = boundary || std::abs(d) <= threshold;
         }
         return boundary ? PointLocationStatus::Boundary : PointLocationStatus::Interior;
+    }
+    PointLocationStatus contains(const Cell &c, V p) const {
+        return model == BoundaryModel::ConstantLatitude ? contains_constant_latitude(c, p) : contains_polygon(c, p);
     }
 };
 PointLocator::PointLocator(const UnstructuredMesh<Kokkos::HostSpace> &mesh, std::span<const index_t> ids, PointLocationOptions options) {

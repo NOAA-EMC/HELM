@@ -332,3 +332,72 @@ def test_candidate_partitions_excludes_disjoint_shards():
 def test_distributed_point_locator_has_no_python_mpi_surface():
     assert not hasattr(axis.axis_py, "_DistributedPointLocator")
     assert "comm" not in inspect.signature(axis.DistributedPointLocator).parameters
+
+
+def test_native_locator_rejects_strided_inputs():
+    native = axis.axis_py._PointLocator(point_mesh(), np.array([1], dtype=np.int64), 1e-10, 64, 24, 1)
+    coordinates = np.asfortranarray(np.array([[0.5, 0.5], [0.25, 0.25]], dtype=float))
+
+    with pytest.raises(ValueError, match="Fortran contiguous"):
+        native.locate(np.array([1], dtype=np.int64), coordinates[:1, :], axis.CoordinateSystem.Cartesian3D)
+    with pytest.raises(ValueError, match="contiguous"):
+        native.locate(np.array([1, 2, 3, 4], dtype=np.int64)[::2], coordinates, axis.CoordinateSystem.Cartesian3D)
+    with pytest.raises(ValueError, match="contiguous"):
+        axis.axis_py._PointLocator(point_mesh(), np.array([1, 2, 3, 4], dtype=np.int64)[::2], 1e-10, 64, 24, 1)
+
+
+def test_canonical_points_clamp_polar_longitude():
+    from axis.point_locator import _canonical_points
+
+    xyz = _canonical_points(np.array([[0.0, 90.0], [180.0, 90.0]]), axis.CoordinateSystem.SphericalDeg)
+
+    np.testing.assert_array_equal(xyz, [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+
+
+def test_nearest_cell_locator_uses_authoritative_centers_and_tie_breaks():
+    pytest.importorskip("scipy")
+    mesh = adjacent_mesh()
+    centers = np.array([[0.5, 0.5], [1.5, 0.5]])
+    locator = axis.NearestCellLocator(mesh, [20, 10], centers=centers)
+
+    result = locator.locate([3, 1], [[0.5, 0.5], [1.5, 0.5]])
+
+    np.testing.assert_array_equal(result.point_ids, [3, 1])
+    np.testing.assert_array_equal(result.cell_ids, [20, 10])
+    np.testing.assert_array_equal(result.cell_indices, [0, 1])
+
+    tied = axis.NearestCellLocator(mesh, [20, 10], centers=np.array([[0.5, 0.5], [0.5, 0.5]]))
+    np.testing.assert_array_equal(tied.locate([1], [[0.5, 0.5]]).cell_ids, [10])
+
+
+def test_nearest_cell_locator_handles_empty_queries_and_poles():
+    pytest.importorskip("scipy")
+    mesh = axis.make_ugrid_mesh(
+        np.array([[0, 0], [2, 0], [2, 2], [0, 2]], dtype=float),
+        np.array([0, 4], dtype=np.int64),
+        np.arange(4, dtype=np.int64),
+        boundary_model=axis.BoundaryModel.GreatCircle,
+    )
+    locator = axis.NearestCellLocator(mesh, [77], centers=np.array([[1.0, 1.0]]))
+
+    empty = locator.locate([], np.empty((0, 2)))
+    polar = locator.locate([1, 2], [[0.0, 90.0], [180.0, 90.0]])
+
+    assert empty.cell_ids.shape == (0,)
+    np.testing.assert_array_equal(polar.cell_ids, [77, 77])
+
+
+def test_distributed_point_locator_from_shards_requires_active_client(monkeypatch):
+    pytest.importorskip("distributed")
+    import distributed
+
+    def no_client():
+        raise ValueError("no client")
+
+    monkeypatch.setattr(distributed, "get_client", no_client)
+    with pytest.raises(RuntimeError, match="active distributed.Client"):
+        axis.DistributedPointLocator.from_shards(
+            [lambda: ({}, np.array([1], dtype=np.int64))],
+            coordinate_system=axis.CoordinateSystem.Cartesian3D,
+            boundary_model=axis.BoundaryModel.CartesianStraight,
+        )
