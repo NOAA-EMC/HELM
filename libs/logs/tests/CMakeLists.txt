@@ -84,10 +84,11 @@ function(logs_add_unit_test)
             NAME ${ARG_NAME}
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${LOGS_MPI_TEST_NUMPROCS}
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${ARG_NAME}> ${MPIEXEC_POSTFLAGS}
-            PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS MPI;unit
         )
+        set_tests_properties("${ARG_NAME}" PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS "MPI;unit")
     else()
-        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME} LABELS unit)
+        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+        set_tests_properties(${ARG_NAME} PROPERTIES LABELS unit)
     endif()
 endfunction()
 
@@ -121,10 +122,11 @@ function(logs_add_property_test)
             NAME ${ARG_NAME}
             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${LOGS_MPI_TEST_NUMPROCS}
                     ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${ARG_NAME}> ${MPIEXEC_POSTFLAGS}
-            PROPERTIES PROCESSORS ${LOGS_MPI_TEST_NUMPROCS} LABELS MPI;property
         )
+        set_tests_properties(${ARG_NAME} PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS "MPI;property")
     else()
-        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME} LABELS property)
+        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+        set_tests_properties(${ARG_NAME} PROPERTIES LABELS property)
     endif()
 endfunction()
 
