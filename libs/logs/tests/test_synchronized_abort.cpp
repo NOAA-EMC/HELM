@@ -17,7 +17,6 @@
 ///   Validates: Requirements 5.6, 9.5
 ///   Non-FATAL operations never invoke MPI_Abort or std::exit.
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <rapidcheck.h>
 #include <rapidcheck/gtest.h>
@@ -90,10 +89,10 @@ TEST(SynchronizedAbort, FatalFormatAndFlushPrecedeAbort_MultipleSinks) {
         << "FATAL message must be dispatched to all configured sinks before abort";
 
     EXPECT_NE(combined_messages.str(), std::string(""));
-    EXPECT_THAT(combined_messages.str(), ::testing::ContainsRegex(marker));
+    EXPECT_NE(combined_messages.str().find(marker), std::string::npos);
 
     ASSERT_EQ(stream_messages.count(), 1) << "FATAL message should go to second sink as well";
-    EXPECT_THAT(stream_messages.entries()[0], ::testing::ContainsRegex(marker));
+    EXPECT_NE(stream_messages.entries()[0].find(marker), std::string::npos);
 }
 
 RC_GTEST_PROP(SynchronizedAbort, FatalFormatAndFlushPrecedeAbort_RandomMessage, ()) {
