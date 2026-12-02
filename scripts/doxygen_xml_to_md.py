@@ -174,6 +174,64 @@ def parse_return_docs(
     return returns
 
 
+def parse_exception_docs(
+    detailed_elem: ET.Element | None,
+    filename: str,
+    symbols: dict[str, Target],
+) -> list[tuple[str, str]]:
+    """Parse <parameterlist kind='exception'> (@throws) into (type, description) pairs."""
+    exceptions: list[tuple[str, str]] = []
+    if detailed_elem is None:
+        return exceptions
+
+    for plist in detailed_elem.findall(".//parameterlist"):
+        if plist.attrib.get("kind") != "exception":
+            continue
+        for item in plist.findall("parameteritem"):
+            desc = render_inline(item.find("parameterdescription"), filename, symbols)
+            namelist = item.find("parameternamelist")
+            if namelist is None:
+                continue
+            for exception_elem in namelist.findall("parametername"):
+                exception_type = clean_text(exception_elem)
+                if exception_type or desc:
+                    exceptions.append((exception_type, desc))
+    return exceptions
+
+
+SIMPLESECT_SECTIONS = {
+    "note": "Notes",
+    "warning": "Warnings",
+    "pre": "Preconditions",
+    "post": "Postconditions",
+    "remark": "Remarks",
+}
+
+
+def parse_simplesect_docs(
+    detailed_elem: ET.Element | None,
+    filename: str,
+    symbols: dict[str, Target],
+) -> list[tuple[str, list[str]]]:
+    """Parse <simplesect> notes, warnings, and pre/post conditions in section order."""
+    sections: list[tuple[str, list[str]]] = []
+    if detailed_elem is None:
+        return sections
+
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for ssect in detailed_elem.findall(".//simplesect"):
+        title = SIMPLESECT_SECTIONS.get(ssect.attrib.get("kind", ""))
+        if title is None:
+            continue
+        desc = render_inline(ssect, filename, symbols)
+        if desc:
+            grouped[title].append(desc)
+    for title in dict.fromkeys(SIMPLESECT_SECTIONS.values()):
+        if grouped[title]:
+            sections.append((title, grouped[title]))
+    return sections
+
+
 def safe_slug(name: str) -> str:
     """Convert a symbol/compound name into a filesystem-safe Markdown slug."""
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("_")
@@ -200,7 +258,25 @@ def referenced_types(member: ET.Element, filename: str, symbols: dict[str, Targe
     return types
 
 
-def render_member(member: ET.Element, filename: str, symbols: dict[str, Target]) -> list[str]:
+def unique_anchor(base: str, used_anchors: set[str] | None) -> str:
+    """Return a page-unique anchor, suffixing duplicates with a counter."""
+    if used_anchors is None:
+        return base
+    anchor = base
+    counter = 2
+    while anchor in used_anchors:
+        anchor = f"{base}-{counter}"
+        counter += 1
+    used_anchors.add(anchor)
+    return anchor
+
+
+def render_member(
+    member: ET.Element,
+    filename: str,
+    symbols: dict[str, Target],
+    used_anchors: set[str] | None = None,
+) -> list[str]:
     """Render a single Doxygen memberdef (function, subroutine, variable) to Markdown."""
     name = clean_text(member.find("name"))
     type_str = clean_text(member.find("type"))
@@ -210,6 +286,8 @@ def render_member(member: ET.Element, filename: str, symbols: dict[str, Target])
     prose = extract_prose(detailed_elem, filename, symbols)
     param_docs = parse_param_docs(detailed_elem, filename, symbols)
     return_docs = parse_return_docs(detailed_elem, filename, symbols)
+    exception_docs = parse_exception_docs(detailed_elem, filename, symbols)
+    simplesect_docs = parse_simplesect_docs(detailed_elem, filename, symbols)
 
     sig = f"{type_str} {name}{args_str}".strip()
     lines = [
@@ -272,6 +350,20 @@ def render_member(member: ET.Element, filename: str, symbols: dict[str, Target])
                 lines.append(f"- {r_desc}")
         lines.append("")
 
+    if exception_docs:
+        lines.append("**Throws:**")
+        lines.append("")
+        for exception_type, e_desc in exception_docs:
+            prefix = f"`{exception_type}`: " if exception_type else ""
+            lines.append(f"- {prefix}{e_desc or '—'}")
+        lines.append("")
+
+    for title, descriptions in simplesect_docs:
+        lines.append(f"**{title}:**")
+        lines.append("")
+        lines.extend(f"- {description}" for description in descriptions)
+        lines.append("")
+
     enum_values = member.findall("enumvalue")
     if enum_values:
         lines.extend(
@@ -282,10 +374,10 @@ def render_member(member: ET.Element, filename: str, symbols: dict[str, Target])
         )
         for value in enum_values:
             value_name = clean_text(value.find("name"))
-            initializer = clean_text(value.find("initializer")).lstrip("= ")
+            initializer = clean_text(value.find("initializer")).lstrip("= ").replace("|", "\\|")
             value_cell = f"`{initializer}`" if initializer else "—"
-            description = render_inline(value.find("briefdescription"), filename, symbols) or "—"
-            anchor = "enumvalue-" + re.sub(r"[^a-z0-9]+", "-", value_name.lower()).strip("-")
+            description = render_inline(value.find("briefdescription"), filename, symbols).replace("|", "\\|") or "—"
+            anchor = unique_anchor("enumvalue-" + re.sub(r"[^a-z0-9]+", "-", value_name.lower()).strip("-"), used_anchors)
             lines.append(f'| <a id="{anchor}"></a>`{value_name}` | {value_cell} | {description} |')
         lines.append("")
 
@@ -311,6 +403,18 @@ def member_category(member: ET.Element, compound_kind: str) -> str:
     if kind == "define":
         return "Macros"
     return "Other"
+
+
+MEMBER_CATEGORIES = ("Types", "Attributes", "Methods", "Functions", "Variables", "Friends", "Macros", "Other")
+
+
+def group_members(compound: Compound) -> dict[str, list[ET.Element]]:
+    """Group a compound's members by display category, preserving source order."""
+    groups: dict[str, list[ET.Element]] = defaultdict(list)
+    for section in compound.cdef.findall("sectiondef"):
+        for member in section.findall("memberdef"):
+            groups[member_category(member, compound.kind)].append(member)
+    return groups
 
 
 def member_label(member: ET.Element) -> str:
@@ -361,11 +465,8 @@ def render_summary(compound: Compound, compounds: list[Compound], symbols: dict[
                 )
             )
 
-    groups: dict[str, list[ET.Element]] = defaultdict(list)
-    for section in compound.cdef.findall("sectiondef"):
-        for member in section.findall("memberdef"):
-            groups[member_category(member, compound.kind)].append(member)
-    for category in ("Types", "Attributes", "Methods", "Functions", "Variables", "Friends", "Macros", "Other"):
+    groups = group_members(compound)
+    for category in MEMBER_CATEGORIES:
         members = groups.get(category)
         if not members:
             continue
@@ -393,25 +494,24 @@ def render_summary(compound: Compound, compounds: list[Compound], symbols: dict[
 
 def render_details(compound: Compound, symbols: dict[str, Target]) -> list[str]:
     """Render grouped detailed member reference below the summary."""
-    groups: dict[str, list[ET.Element]] = defaultdict(list)
-    for section in compound.cdef.findall("sectiondef"):
-        for member in section.findall("memberdef"):
-            groups[member_category(member, compound.kind)].append(member)
+    groups = group_members(compound)
 
     lines: list[str] = []
-    for category in ("Types", "Attributes", "Methods", "Functions", "Variables", "Friends", "Macros", "Other"):
+    used_anchors: set[str] = set()
+    for category in MEMBER_CATEGORIES:
         members = groups.get(category)
         if not members:
             continue
         lines.extend([f"## {category} details", ""])
         for member in members:
-            lines.extend(render_member(member, compound.filename, symbols))
+            lines.extend(render_member(member, compound.filename, symbols, used_anchors))
     return lines
 
 
 def read_compounds(xml_dir: Path) -> list[Compound]:
     """Read and normalize all supported Doxygen compounds."""
     compounds: list[Compound] = []
+    seen_filenames: set[str] = set()
     for xml_file in sorted(xml_dir.glob("*.xml")):
         if xml_file.name == "index.xml":
             continue
@@ -425,12 +525,17 @@ def read_compounds(xml_dir: Path) -> list[Compound]:
         name = clean_text(cdef.find("compoundname"))
         if not name:
             continue
+        base = f"{kind}_{safe_slug(name)}"
+        filename = f"{base}.md"
+        if filename in seen_filenames:
+            filename = f"{base}_{safe_slug(cdef.attrib.get('id', ''))}.md"
+        seen_filenames.add(filename)
         compounds.append(
             Compound(
                 compound_id=cdef.attrib.get("id", ""),
                 name=name,
                 kind=kind,
-                filename=f"{kind}_{safe_slug(name)}.md",
+                filename=filename,
                 cdef=cdef,
             )
         )
@@ -481,16 +586,18 @@ def write_compound(
     (out_dir / compound.filename).write_text("\n".join(lines), encoding="utf-8")
 
 
-def render_index(compounds: list[Compound]) -> str:
+def render_index(
+    compounds: list[Compound], title: str = "API Reference", subtitle: str = "Auto-generated from Doxygen XML."
+) -> str:
     """Render a grouped API hub for namespaces, types, files, and modules."""
     lines = [
         "---",
-        'title: "API Reference"',
+        f'title: "{title}"',
         "---",
         "",
-        "# API Reference",
+        f"# {title}",
         "",
-        "Auto-generated from Doxygen XML.",
+        subtitle,
         "",
     ]
 
@@ -537,6 +644,12 @@ def main() -> None:
     parser.add_argument("--xml-dir", type=Path, required=True, help="Path to Doxygen XML directory")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output Markdown directory")
     parser.add_argument("--clean", action="store_true", help="Remove existing output directory first")
+    parser.add_argument("--title", default="API Reference", help="Title and frontmatter for the generated index page")
+    parser.add_argument(
+        "--subtitle",
+        default="Auto-generated from Doxygen XML.",
+        help="Subtitle line under the generated index heading",
+    )
     args = parser.parse_args()
 
     if args.clean and args.out_dir.exists():
@@ -547,7 +660,7 @@ def main() -> None:
     symbols, namespaces = build_symbols(compounds)
     for compound in compounds:
         write_compound(compound, args.out_dir, compounds, symbols, namespaces)
-    (args.out_dir / "index.md").write_text(render_index(compounds), encoding="utf-8")
+    (args.out_dir / "index.md").write_text(render_index(compounds, args.title, args.subtitle), encoding="utf-8")
     print(f"Generated {len(compounds)} API pages in {args.out_dir}")
 
 

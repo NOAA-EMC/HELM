@@ -60,33 +60,73 @@ def stage_axis_python(build):
     (package / "axis_py.pyi").write_text(ast.unparse(tree) + "\n", encoding="utf-8")
 
 
-def stage_guides():
+FENCED_BLOCK = re.compile(r"(^```[^\n]*\n.*?^```[ \t]*$)", re.DOTALL | re.MULTILINE)
+MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\([^ )]+\)")
+MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\(([^ )]+)\)")
+
+
+def protect_images(part: str) -> tuple[str, list[str]]:
+    """Replace Markdown images with placeholders so link rewriting keeps them."""
+    images: list[str] = []
+
+    def protect(match):
+        images.append(match.group(0))
+        return f"\x00image{len(images) - 1}\x00"
+
+    return MARKDOWN_IMAGE.sub(protect, part), images
+
+
+def rewrite_guide_links(text, source):
+    """Point relative links at their GitHub URL, leaving code blocks and images intact."""
+
+    def rewrite(match):
+        link = match.group(2)
+        if not link or link.startswith(("#", "/")) or urlsplit(link).scheme:
+            return match.group(0)
+        path, separator, fragment = link.partition("#")
+        absolute = (source.parent / path).resolve()
+        if not absolute.exists():
+            # Some guides link to repository-level files such as LICENSE.
+            fallback = (ROOT / path).resolve()
+            if fallback.is_relative_to(ROOT) and fallback.exists():
+                absolute = fallback
+            else:
+                print(f"WARNING: {source.relative_to(ROOT)} links to missing {path}", file=sys.stderr)
+                return match.group(1)
+        if not absolute.is_relative_to(ROOT):
+            return match.group(0)
+        view = "tree" if absolute.is_dir() else "blob"
+        url = f"https://github.com/NOAA-EMC/HELM/{view}/develop/" + absolute.relative_to(ROOT).as_posix()
+        return "[" + match.group(1) + "](" + url + (separator + fragment if separator else "") + ")"
+
+    parts = FENCED_BLOCK.split(text)
+    for index, part in enumerate(parts):
+        if FENCED_BLOCK.fullmatch(part):
+            continue
+        # Protect images so a badge wrapping a local link keeps its image source.
+        protected, images = protect_images(part)
+        protected = MARKDOWN_LINK.sub(rewrite, protected)
+        for image_index, image in enumerate(images):
+            protected = protected.replace(f"\x00image{image_index}\x00", image)
+        parts[index] = protected
+    return "".join(parts)
+
+
+def stage_guides(target: Path | None = None, *, root: Path = ROOT) -> None:
     """Expose existing guides without maintaining a second copy of their text."""
-    target = ROOT / "docs" / "website" / "generated"
+    target = root / "docs" / "website" / "generated" if target is None else target
     target.mkdir(parents=True, exist_ok=True)
-    sources = [ROOT / "libs" / name / "README.md" for name in LIBRARIES]
-    sources += list((ROOT / "libs" / "axis" / "docs").glob("*.md"))
+    for name in LIBRARIES:
+        shutil.rmtree(target / name, ignore_errors=True)
+    sources = [root / "libs" / name / "README.md" for name in LIBRARIES]
+    sources += list((root / "libs" / "axis" / "docs").glob("*.md"))
     for source in sources:
         if source.name == "README.md":
             destination = target / source.parent.name / "index.md"
         else:
             destination = target / "axis" / source.name
         destination.parent.mkdir(parents=True, exist_ok=True)
-        text = source.read_text(encoding="utf-8")
-
-        def rewrite(match, source=source):
-            link = match.group(2)
-            if not link or link.startswith(("#", "/")) or urlsplit(link).scheme:
-                return match.group(0)
-            path, separator, fragment = link.partition("#")
-            absolute = (source.parent / path).resolve()
-            if not absolute.is_relative_to(ROOT):
-                return match.group(0)
-            url = "https://github.com/NOAA-EMC/HELM/blob/develop/" + absolute.relative_to(ROOT).as_posix()
-            return match.group(1) + url + (separator + fragment if separator else "") + match.group(3)
-
-        text = re.sub(r"(\]\()([^ )]+)(\))", rewrite, text)
-        destination.write_text(text, encoding="utf-8")
+        destination.write_text(rewrite_guide_links(source.read_text(encoding="utf-8"), source), encoding="utf-8")
 
 
 def main():
@@ -132,21 +172,16 @@ QUIET = YES
                 "--out-dir",
                 str(api),
                 "--clean",
+                "--title",
+                f"{name.upper()} native API",
+                "--subtitle",
+                "Auto-generated from public source declarations and comments.",
             ],
             check=True,
             cwd=ROOT,
         )
-        index = api / "index.md"
-        if not index.is_file():
+        if not (api / "index.md").is_file():
             sys.exit(f"The Doxygen XML converter produced no API index for {name}")
-        content = index.read_text(encoding="utf-8")
-        content = content.replace("# API Reference", f"# {name.upper()} native API", 1)
-        content = content.replace(
-            "Auto-generated from Doxygen XML.",
-            "Auto-generated from public source declarations and comments.",
-            1,
-        )
-        index.write_text(content, encoding="utf-8")
     stage_guides()
     shutil.rmtree(ROOT / "site", ignore_errors=True)
     subprocess.run([sys.executable, "-m", "zensical", "build"], check=True, cwd=ROOT)
