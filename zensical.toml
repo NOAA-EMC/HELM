@@ -1,0 +1,34 @@
+[project]
+site_name = "HELM documentation"
+site_description = "Documentation for the HELM library ecosystem"
+site_url = "https://noaa-emc.github.io/HELM/"
+repo_url = "https://github.com/NOAA-EMC/HELM"
+docs_dir = "docs/website"
+site_dir = "site"
+extra_css = ["assets/stylesheets/extra.css"]
+nav = [
+  { "Home" = "index.md" },
+  { "Tutorials" = "tutorials.md" },
+  { "How-to guides" = "how-to.md" },
+  { "Explanation" = "explanation.md" },
+  { "Libraries" = [
+    { "All libraries" = "libraries.md" },
+    { "AMIO" = [{ "Overview" = "libraries/amio/index.md" }, { "Tutorial" = "libraries/amio/tutorial.md" }, { "How-to" = "libraries/amio/how-to.md" }, { "Reference" = "libraries/amio/reference.md" }, { "Explanation" = "libraries/amio/explanation.md" }, { "Native API" = "generated/api/amio/index.md" }] },
+    { "AXIS" = [{ "Overview" = "libraries/axis/index.md" }, { "Tutorial" = "libraries/axis/tutorial.md" }, { "How-to" = "libraries/axis/how-to.md" }, { "Reference" = "libraries/axis/reference.md" }, { "Explanation" = "libraries/axis/explanation.md" }, { "Native API" = "generated/api/axis/index.md" }, { "Python API" = "axis/python/index.md" }] },
+    { "BLEND" = [{ "Overview" = "libraries/blend/index.md" }, { "Tutorial" = "libraries/blend/tutorial.md" }, { "How-to" = "libraries/blend/how-to.md" }, { "Reference" = "libraries/blend/reference.md" }, { "Explanation" = "libraries/blend/explanation.md" }, { "Native API" = "generated/api/blend/index.md" }] },
+    { "CONF" = [{ "Overview" = "libraries/conf/index.md" }, { "Tutorial" = "libraries/conf/tutorial.md" }, { "How-to" = "libraries/conf/how-to.md" }, { "Reference" = "libraries/conf/reference.md" }, { "Explanation" = "libraries/conf/explanation.md" }, { "Native API" = "generated/api/conf/index.md" }] },
+    { "DAGR" = [{ "Overview" = "libraries/dagr/index.md" }, { "Tutorial" = "libraries/dagr/tutorial.md" }, { "How-to" = "libraries/dagr/how-to.md" }, { "Reference" = "libraries/dagr/reference.md" }, { "Explanation" = "libraries/dagr/explanation.md" }, { "Native API" = "generated/api/dagr/index.md" }] },
+    { "HALO" = [{ "Overview" = "libraries/halo/index.md" }, { "Tutorial" = "libraries/halo/tutorial.md" }, { "How-to" = "libraries/halo/how-to.md" }, { "Reference" = "libraries/halo/reference.md" }, { "Explanation" = "libraries/halo/explanation.md" }, { "Native API" = "generated/api/halo/index.md" }] },
+    { "LOGS" = [{ "Overview" = "libraries/logs/index.md" }, { "Tutorial" = "libraries/logs/tutorial.md" }, { "How-to" = "libraries/logs/how-to.md" }, { "Reference" = "libraries/logs/reference.md" }, { "Explanation" = "libraries/logs/explanation.md" }, { "Native API" = "generated/api/logs/index.md" }] },
+    { "SPAN" = [{ "Overview" = "libraries/span/index.md" }, { "Tutorial" = "libraries/span/tutorial.md" }, { "How-to" = "libraries/span/how-to.md" }, { "Reference" = "libraries/span/reference.md" }, { "Explanation" = "libraries/span/explanation.md" }, { "Native API" = "generated/api/span/index.md" }] },
+    { "TICK" = [{ "Overview" = "libraries/tick/index.md" }, { "Tutorial" = "libraries/tick/tutorial.md" }, { "How-to" = "libraries/tick/how-to.md" }, { "Reference" = "libraries/tick/reference.md" }, { "Explanation" = "libraries/tick/explanation.md" }, { "Native API" = "generated/api/tick/index.md" }] },
+  ] },
+  { "Reference" = ["reference.md", { "AXIS Python" = "axis/python/index.md" }] },
+  { "Contributing to docs" = "contributing.md" },
+]
+
+[project.theme]
+custom_dir = "overrides"
+
+[project.plugins.mkdocstrings.handlers.python]
+paths = [".docs-build/axis-python"]

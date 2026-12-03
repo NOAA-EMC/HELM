@@ -12,7 +12,7 @@ for legacy Fortran domain models. All parsing is stateless and thread-safe; each
 
 - **Stateless RAII parser** — `conf::Config` owns its yaml-cpp node tree; no global
   state, no singletons, safe for multi-threaded use.
-- **Type-safe value access** — `conf::Value` provides `.as<T>()` with clear error
+- **Type-safe value access** — `conf::Value` provides typed conversions such as `.as_int()` with clear error
   messages on type mismatch or missing key.
 - **Fortran interop** — optional `conf_mod` Fortran module via `iso_c_binding` for
   reading YAML from Fortran domain models (controlled by `BUILD_FORTRAN=ON`).
