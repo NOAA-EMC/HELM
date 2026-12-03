@@ -62,7 +62,11 @@ def _inspect(tile: MeshTile, budget: int) -> tuple[list[float], int, int]:
     cost = sum(array.nbytes for array in arrays) * 4 + tile.size * 256
     if cost > budget:
         raise MemoryError(f"mesh tile estimated at {cost} bytes exceeds {budget} bytes")
-    return axis_py._conservative_tile_bounds(axis_py.make_ugrid_mesh(arrays[0], arrays[1], arrays[2], arrays[3])), cost, int(np.diff(arrays[1]).max())  # type: ignore[attr-defined]
+    return (
+        axis_py._conservative_tile_bounds(axis_py.make_ugrid_mesh(arrays[0], arrays[1], arrays[2], arrays[3])),
+        cost,
+        int(np.diff(arrays[1]).max()),
+    )  # type: ignore[attr-defined]
 
 
 def _overlaps(source: list[float], target: list[float]) -> bool:
