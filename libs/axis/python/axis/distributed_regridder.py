@@ -62,7 +62,7 @@ def _inspect(tile: MeshTile, budget: int) -> tuple[list[float], int, int]:
     cost = sum(array.nbytes for array in arrays) * 4 + tile.size * 256
     if cost > budget:
         raise MemoryError(f"mesh tile estimated at {cost} bytes exceeds {budget} bytes")
-    return axis_py._conservative_tile_bounds(axis_py.make_ugrid_mesh(*arrays[:4])), cost, int(np.diff(arrays[1]).max())  # type: ignore[attr-defined]
+    return axis_py._conservative_tile_bounds(axis_py.make_ugrid_mesh(arrays[0], arrays[1], arrays[2], arrays[3])), cost, int(np.diff(arrays[1]).max())  # type: ignore[attr-defined]
 
 
 def _overlaps(source: list[float], target: list[float]) -> bool:
@@ -70,7 +70,7 @@ def _overlaps(source: list[float], target: list[float]) -> bool:
 
 
 def _points(arrays: tuple[np.ndarray, ...], method: str) -> np.ndarray:
-    mesh = axis_py.make_ugrid_mesh(*arrays[:4])
+    mesh = axis_py.make_ugrid_mesh(arrays[0], arrays[1], arrays[2], arrays[3])
     points = axis_py._stencil_query_points(mesh, {"method": method, "line_type": "great_circle"})  # type: ignore[attr-defined]
     return np.asarray(points, dtype=np.float32)
 
@@ -184,7 +184,8 @@ def _build(
         xy = xy[first]
         connectivity = inverse[connectivity]
     source = axis_py.make_ugrid_mesh(np.asfortranarray(xy), np.concatenate(offsets), connectivity, np.concatenate(masks))
-    destination = axis_py.make_ugrid_mesh(*_load(target)[:4])
+    target_arrays = _load(target)
+    destination = axis_py.make_ugrid_mesh(target_arrays[0], target_arrays[1], target_arrays[2], target_arrays[3])
     config = {"method": method, "line_type": "great_circle", "unmapped": "ignore", "norm_type": norm}
     matrix = axis_py._generate_local_weight_block(source, destination, config)  # type: ignore[attr-defined]
     reconstruction = axis_py._pack_reconstruction(matrix) if matrix.has_linear_reconstruction else None  # type: ignore[attr-defined]
