@@ -22,8 +22,8 @@ namespace halo {
 /// @param source       Peer whose payload this rank receives.
 /// @param max_elements Upper bound on any single transfer in this call.
 /// @return Received payload from `source`, sized by the exchanged header count.
-/// @throws std::runtime_error collectively on invalid peers, budget overflow,
-///         or mismatched send/receive bounds.
+/// @throws std::invalid_argument collectively on invalid peers, budget overflow,
+///         or mismatched send/receive bounds (and std::runtime_error on MPI errors).
 template <class T>
 std::vector<T> bounded_peer_exchange(const Communicator &comm, std::span<const T> send, int destination, int source, std::size_t max_elements) {
     static_assert(detail::has_native_mpi_type_v<T>);
