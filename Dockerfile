@@ -88,6 +88,8 @@ RUN git clone https://github.com/emil-e/rapidcheck.git /tmp/rapidcheck \
 # 5. Clone and install KokkosKernels (sparse linear algebra — spmv, sort)
 # Provides hardware-tuned SpMV (cuSPARSE on GPU, MKL on CPU) for AXIS CSR apply.
 # Only the Sparse component is enabled — no BLAS/LAPACK/Batched/Graph/ODE.
+# Pin the release branch to match the Kokkos 5.1.1 installed above; the
+# development head tracks Kokkos versions newer than 5.1.1.
 RUN git clone --depth 1 --branch 5.1.1 https://github.com/kokkos/kokkos-kernels.git /tmp/kokkos-kernels \
     && cd /tmp/kokkos-kernels \
     && cmake -B build \
