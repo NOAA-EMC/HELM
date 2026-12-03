@@ -48,4 +48,15 @@ TEST(SphericalSharedBoundary, SharedVertexWithRealOverlap) {
     EXPECT_GT(SphericalClipper::overlap_area(a, b), 0.0);
     EXPECT_GT(SphericalClipper::overlap_area(b, a), 0.0);
 }
+TEST(SphericalSharedBoundary, ConcaveSubjectWithSharedReflexVertex) {
+    SphericalPolygon<32> subject;
+    subject.push(spherical_point(0, 0));
+    subject.push(spherical_point(2, 0));
+    subject.push(spherical_point(2, 1));
+    subject.push(spherical_point(1, 1));
+    subject.push(spherical_point(1, 2));
+    subject.push(spherical_point(0, 2));
+    auto clip = cell(0.5, 0.5, 1, 1);
+    EXPECT_GT(SphericalClipper::overlap_area(subject, clip), 0.0);
+}
 }  // namespace

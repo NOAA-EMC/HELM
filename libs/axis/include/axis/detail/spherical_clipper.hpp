@@ -184,7 +184,8 @@ struct SphericalClipper {
             return SphericalPolygon<M>{};
         }
 
-        if (separated_at_shared_vertex(subject, clip_poly)) return SphericalPolygon<M>{};
+        if (separated_at_shared_vertex(subject, clip_poly) ||
+            (is_convex(subject) && separated_at_shared_vertex(clip_poly, subject))) return SphericalPolygon<M>{};
 
         // We use two buffers to alternate input/output during iterative clipping.
         SphericalPolygon<M> buf_a;
@@ -245,6 +246,18 @@ struct SphericalClipper {
     }
 
    private:
+    template <int M>
+    KOKKOS_FUNCTION static bool is_convex(const SphericalPolygon<M> &polygon) noexcept {
+        constexpr double tolerance = 16.0 * 2.2204460492503131e-16;
+        for (int i = 0; i < polygon.n; ++i) {
+            const Vec3 normal = cross(polygon.verts[i], polygon.verts[(i + 1) % polygon.n]);
+            for (int j = 0; j < polygon.n; ++j) {
+                if (dot(normal, polygon.verts[j]) < -tolerance * Kokkos::sqrt(length_sq(normal))) return false;
+            }
+        }
+        return true;
+    }
+
     // A shared vertex can be excluded from an edge's half-space test exactly.
     // Require a safely negative signed distance for every other vertex.
     template <int M>
