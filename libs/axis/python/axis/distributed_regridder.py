@@ -96,7 +96,12 @@ def _tile_candidates(
     for j, point in enumerate(target):
         delta = points - point
         squared = np.sum(delta * delta, axis=1)
-        order = np.lexsort((global_rows, squared))[:count]
+        if 0 < count < len(rows):
+            cutoff = squared[np.argpartition(squared, count - 1)[count - 1]]
+            pool = np.flatnonzero(squared <= cutoff)
+            order = pool[np.lexsort((global_rows[pool], squared[pool]))[:count]]
+        else:
+            order = np.lexsort((global_rows, squared))[:count]
         distances[j] = squared[order]
         ids[j] = global_rows[order]
     return distances, ids
@@ -168,7 +173,13 @@ def _build(
     if method == "conservative2nd":
         node_ids = np.concatenate([arrays[4] for arrays in sources])
         _, first, inverse = np.unique(node_ids, return_index=True, return_inverse=True)
-        if not np.allclose(xy, xy[first[inverse]], atol=1e-10, rtol=0):
+        reference = xy[first[inverse]]
+        longitude_difference = np.abs((xy[:, 0] - reference[:, 0] + 180.0) % 360.0 - 180.0)
+        latitude_difference = np.abs(xy[:, 1] - reference[:, 1])
+        if not (
+            np.all(latitude_difference <= 1e-10)
+            and np.all((longitude_difference <= 1e-10) | (np.abs(reference[:, 1]) >= 90.0 - 1e-10))
+        ):
             raise ValueError("shared node IDs must have consistent coordinates")
         xy = xy[first]
         connectivity = inverse[connectivity]
@@ -290,6 +301,7 @@ class DistributedRegridder:
             if self._method == "conservative2nd":
                 closure = dict(selected)
                 frontier = selected
+                split_for_neighbors = False
                 for _ring in range(2):
                     if not frontier:
                         break
@@ -297,6 +309,9 @@ class DistributedRegridder:
                         [self._client.submit(_active_nodes, source[i], rows, pure=False) for i, rows in frontier]
                     )
                     if sum(part.nbytes for part in node_parts) > self._budget:
+                        if split_target(index, target):
+                            split_for_neighbors = True
+                            break
                         raise MemoryError(f"destination tile {index} exceeds the neighbor query budget")
                     nodes = np.unique(np.concatenate(node_parts))
                     if not nodes.size:
@@ -309,6 +324,8 @@ class DistributedRegridder:
                             closure[i] = ring_rows
                         elif (existing_rows := closure[i]) is not None:
                             closure[i] = np.union1d(existing_rows, ring_rows)
+                if split_for_neighbors:
+                    continue
                 selected = tuple(sorted(closure.items()))
             estimate = cost + sum(
                 source_meta[i][1] if rows is None else len(rows) * (256 + 96 * source_meta[i][2]) for i, rows in selected
@@ -330,11 +347,12 @@ class DistributedRegridder:
             blocks.append((block, selected, target.size))
         with self._client.as_current():
             wait([future for future, _, _ in blocks])
-        ready = []
-        for future, selected, size in blocks:
+        for future, _, _ in blocks:
             if future.status != "finished":
                 future.result()  # Raise worker errors without gathering successful blocks.
-            columns = self._client.submit(_block_columns, future, pure=False).result()
+        all_columns = self._client.gather([self._client.submit(_block_columns, future, pure=False) for future, _, _ in blocks])
+        ready = []
+        for (future, selected, size), columns in zip(blocks, all_columns, strict=True):
             requests = []
             start = 0
             for i, rows in selected:
@@ -356,7 +374,7 @@ class DistributedRegridder:
 
         if not self._blocks:
             raise RuntimeError("fit must complete before apply")
-        if not isinstance(data.data, da.Array) or data.sizes[dim] != sum(self._source_sizes):
+        if not isinstance(data.data, da.Array) or dim not in data.dims or data.sizes[dim] != sum(self._source_sizes):
             raise ValueError("data must be Dask backed and match the fitted source cell dimension")
         ordered = data.transpose(..., dim)
         values = ordered.data.rechunk({ordered.ndim - 1: self._source_sizes})
@@ -364,15 +382,16 @@ class DistributedRegridder:
             values[..., start : start + size]
             for start, size in zip(np.cumsum([0, *self._source_sizes[:-1]]), self._source_sizes, strict=True)
         ]
-        inputs = values.to_delayed()
-        output = np.empty((*inputs.shape[:-1], len(self._blocks)), dtype=object)
-        for batch_index in np.ndindex(inputs.shape[:-1]):
+        batch_blocks = values.numblocks[:-1]
+        block_delayed = [
+            [source_chunks[i][..., rows].rechunk({ordered.ndim - 1: -1}).to_delayed() for i, rows in selected]
+            for _, selected, _, _ in self._blocks
+        ]
+        output = np.empty((*batch_blocks, len(self._blocks)), dtype=object)
+        for batch_index in np.ndindex(batch_blocks):
             shape = tuple(values.chunks[d][i] for d, i in enumerate(batch_index))
-            for j, (block, selected, size, columns) in enumerate(self._blocks):
-                chunks = [
-                    source_chunks[i][..., rows].rechunk({ordered.ndim - 1: -1}).to_delayed()[(*batch_index, 0)]
-                    for i, rows in selected
-                ]
+            for j, (block, _selected, size, columns) in enumerate(self._blocks):
+                chunks = [array[(*batch_index, 0)] for array in block_delayed[j]]
                 result = delayed(_apply)(block, size, shape, *chunks, columns=columns)
                 output[(*batch_index, j)] = da.from_delayed(result, shape=(*shape, size), dtype=np.float64)
         coords = {name: coord for name, coord in ordered.coords.items() if dim not in coord.dims}

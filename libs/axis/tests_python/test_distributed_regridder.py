@@ -131,3 +131,20 @@ def test_apply_gathers_only_columns_used_by_weight_block():
         assert len(requests) == 1
         np.testing.assert_array_equal(requests[0][1], [0])
         np.testing.assert_allclose(regridder.apply(data, dim="cell").compute(), [2.0])
+
+
+def test_candidate_ties_use_global_cell_order():
+    from axis.distributed_regridder import _tile_candidates
+
+    points = np.array([[1, 0], [-1, 0], [0, 1], [0, -1]], dtype=np.float32)
+    distances, ids = _tile_candidates((points, np.array([9, 3, 7, 1])), np.array([[0, 0]]), 10, 2)
+    np.testing.assert_array_equal(ids, [[11, 13]])
+    np.testing.assert_array_equal(distances, [[1, 1]])
+
+
+def test_shared_node_longitudes_wrap():
+    from axis.distributed_regridder import _build
+
+    west = (*cell(179), np.ones(1, dtype=np.int32), np.array([0, 1, 2, 3]))
+    east = (*cell(-180), np.ones(1, dtype=np.int32), np.array([1, 4, 5, 2]))
+    assert _build(MeshTile(1, partial(cell, 179)), (west, east), "conservative2nd", "dstarea") is not None

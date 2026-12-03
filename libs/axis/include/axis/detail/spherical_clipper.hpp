@@ -184,7 +184,7 @@ struct SphericalClipper {
             return SphericalPolygon<M>{};
         }
 
-        if (separated_at_shared_vertex(subject, clip_poly) || separated_at_shared_vertex(clip_poly, subject)) return SphericalPolygon<M>{};
+        if (separated_at_shared_vertex(subject, clip_poly)) return SphericalPolygon<M>{};
 
         // We use two buffers to alternate input/output during iterative clipping.
         SphericalPolygon<M> buf_a;

@@ -1,4 +1,4 @@
-# Distributed conservative regridding with Dask
+# Distributed regridding with Dask
 
 Use `axis.DistributedRegridder` with a Dask distributed client and spherical
 UGRID mesh tiles in degrees. Each tile supplies a zero-argument loader that
@@ -21,7 +21,9 @@ preserves non-cell coordinates. Attach destination cell coordinates as needed.
 Keep the client alive while computing results. Reuse the fitted regridder for
 additional fields with the same source cell order.
 
-This path supports first-order conservative remapping with great-circle edges.
+The default method is first-order conservative remapping with great-circle edges.
+The API also supports second-order conservative, nearest-neighbor, bilinear,
+bicubic, and patch remapping.
 The default normalization is destination area. Use `norm="fracarea"` for
 coverage normalization. Unmapped cells have zero weight. Fit inspects tile
 bounds on workers and builds one sparse block per destination tile. It splits destination tiles in cell order when the estimated geometry and
