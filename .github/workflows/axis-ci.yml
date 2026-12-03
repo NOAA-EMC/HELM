@@ -13,12 +13,14 @@ on:
       - "libs/axis/**"
       - "Dockerfile"
       - "docker-compose.yml"
+      - ".github/scripts/axis-*"
       - ".github/workflows/axis-ci.yml"
   pull_request:
     paths:
       - "libs/axis/**"
       - "Dockerfile"
       - "docker-compose.yml"
+      - ".github/scripts/axis-*"
       - ".github/workflows/axis-ci.yml"
   workflow_dispatch:
 
@@ -32,7 +34,7 @@ jobs:
     container: ubuntu:24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install build tools and uv
         run: |
           apt-get update

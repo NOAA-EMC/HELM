@@ -2,7 +2,7 @@ name: AXIS wheels and releases
 
 on:
   push:
-    branches: [feature/paper-source]
+    branches: [develop, feature/paper-source]
     tags: ["axis-v*"]
     paths:
       - "libs/axis/**"
@@ -28,10 +28,10 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Check package versions
@@ -42,7 +42,8 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python .github/scripts/axis-release-version.py "$RELEASE_TAG"
-          git merge-base --is-ancestor HEAD origin/feature/paper-source
+          git merge-base --is-ancestor HEAD origin/develop ||
+            git merge-base --is-ancestor HEAD origin/feature/paper-source
 
   wheels:
     needs: version
@@ -62,18 +63,18 @@ jobs:
           - os: macos-15
             arch: arm64
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Build, repair, and test wheels
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           package-dir: libs/axis
           output-dir: wheelhouse
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: axis-wheels-${{ matrix.os }}-${{ matrix.arch }}
           path: wheelhouse/*.whl
@@ -85,8 +86,8 @@ jobs:
     runs-on: ubuntu-latest
     container: python:3.12-slim
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: axis-wheels-ubuntu-24.04-x86_64
           path: wheelhouse
@@ -104,7 +105,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: axis-wheels-*
           merge-multiple: true

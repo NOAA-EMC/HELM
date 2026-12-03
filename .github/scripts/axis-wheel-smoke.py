@@ -15,14 +15,23 @@ import xarray as xr
 # reported by ldd. Repaired wheels must not carry an MPI runtime.
 if len(sys.argv) == 1 and sys.platform in ("linux", "darwin"):
     package = Path(axis.__file__).resolve().parent
-    libraries = list(package.rglob("*.so")) + list(package.rglob("*.dylib"))
-    libraries += list(package.parent.glob("axis_regrid.libs/*"))
+    libraries = [
+        p
+        for p in (
+            *package.rglob("*.so"),
+            *package.rglob("*.dylib"),
+            *package.parent.glob("axis_regrid.libs/*.so*"),
+            *package.parent.glob("axis_regrid.dylibs/*.dylib"),
+        )
+        if p.is_file()
+    ]
+    assert libraries, f"No native libraries found under {package}"
     for library in libraries:
         command = ["ldd", str(library)] if sys.platform == "linux" else ["otool", "-L", str(library)]
         result = subprocess.run(command, capture_output=True, text=True, check=True)
         if re.search(r"\blib(?:mpi|mpich)(?:[_\-.]|$)", result.stdout, re.IGNORECASE):
             sys.exit(f"MPI dependency found in {library}:\n{result.stdout}")
-        if "not found" in result.stdout:
+        if sys.platform == "linux" and "not found" in result.stdout:
             sys.exit(f"Missing dependency in {library}:\n{result.stdout}")
 
 if len(sys.argv) == 1:

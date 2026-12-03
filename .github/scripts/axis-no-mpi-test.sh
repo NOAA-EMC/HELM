@@ -3,12 +3,12 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 if command -v mpicxx >/dev/null || command -v mpiexec >/dev/null; then
-    echo 'MPI tools are present; use a clean MPI-free environment' >&2
+    echo 'FATAL ERROR: MPI tools are present; use a clean MPI-free environment' >&2
     exit 1
 fi
 if find /usr/include /usr/local/include -name mpi.h -print -quit 2>/dev/null | grep -q . ||
    ldconfig -p 2>/dev/null | grep -E 'libmpi(_cxx)?\.so' >/dev/null; then
-    echo 'MPI headers or runtime libraries are present' >&2
+    echo 'FATAL ERROR: MPI headers or runtime libraries are present' >&2
     exit 1
 fi
 scratch=$(mktemp -d)

@@ -11,13 +11,13 @@ The `AXIS wheels and releases` workflow builds and installs wheels for CPython
 a mesh, pass pip's dependency check, and run the CLI before publication.
 Windows, musl, PyPy, free-threaded Python, and GPU backends are outside this matrix.
 
-Wheels contain serial CPU Kokkos and a bundled MPICH 4.2.3 runtime, built with
-the socket device and without external fabric plugins. They disable native PROJ
-and NetCDF support; install optional Python file I/O with the `netcdf` extra.
-The MPI launcher is not shipped. These wheels target local Python regridding;
-use a source build against the site's MPI/Kokkos for multi-node or GPU workloads.
-Do not mix the bundled runtime with a different MPI implementation in one process.
-Source builds retain their existing OpenMP and optional library defaults.
+Wheels contain serial CPU Kokkos with no MPI runtime (`AXIS_ENABLE_MPI=OFF`),
+and they disable native PROJ and NetCDF support; install optional Python file
+I/O with the `netcdf` extra and parallel Python execution with the `dask` or
+`distributed` extras. These wheels target local and Dask-parallel Python
+regridding; use a native CMake source build against the site's MPI/Kokkos
+toolchain for MPI-distributed or GPU workloads. Source builds retain their
+existing OpenMP and optional library defaults.
 
 ## Release procedure
 
@@ -26,11 +26,12 @@ Source builds retain their existing OpenMP and optional library defaults.
    document breaking changes and increment MINOR.
 2. Update `project.version` in `pyproject.toml` and `project(AXIS VERSION ...)`
    in `CMakeLists.txt` together. Merge the change and this workflow into
-   `feature/paper-source`, then wait for all four wheel jobs to pass.
+   `develop` (or `feature/paper-source` while it is still active), then wait
+   for all four wheel jobs to pass.
 3. Tag that exact commit and push the tag:
 
    ```bash
-   git switch feature/paper-source
+   git switch develop
    git pull --ff-only
    git tag -a axis-v0.1.0 -m "AXIS 0.1.0"
    git push origin axis-v0.1.0
@@ -40,7 +41,7 @@ Source builds retain their existing OpenMP and optional library defaults.
    coupling this library's version to other HELM components.
 
 Tag builds verify stable SemVer, package/CMake/tag agreement, and ancestry on
-`feature/paper-source`. All 20 wheels must pass before the release job creates
+`develop` or `feature/paper-source`. All 20 wheels must pass before the release job creates
 a draft, uploads wheels and SHA256SUMS, and publishes generated release notes.
 No PyPI credentials are needed: distribution is through GitHub Releases.
 A branch push, pull request, or manual run only creates workflow artifacts.
