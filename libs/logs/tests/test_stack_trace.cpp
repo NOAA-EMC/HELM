@@ -69,7 +69,7 @@ TEST(StackTraceAttachment, IncludeStackTraceTrue_CarriesStackTraceText) {
     ASSERT_TRUE(record.stack_trace().has_value());
     EXPECT_NE(record.stack_trace().value().find("#0"), std::string::npos);
     EXPECT_NE(record.stack_trace().value().find("my_function"), std::string::npos);
-    EXPECT_NE(record.stack_trace().value().find("my_file.cpp:42"), std::string::npos);
+    EXPECT_NE(record.stack_trace().value().find("\"my_file.cpp\":42"), std::string::npos) << record.stack_trace().value();
     EXPECT_NE(record.stack_trace().value().find("#1"), std::string::npos);
     EXPECT_NE(record.stack_trace().value().find("caller_func"), std::string::npos);
 }
