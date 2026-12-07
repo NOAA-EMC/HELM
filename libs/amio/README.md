@@ -109,6 +109,7 @@ Key CMake options:
 | `AMIO_BUILD_EXAMPLES` | OFF | Build C/Fortran examples |
 | `AMIO_BUILD_DOCS` | OFF | Build MkDocs documentation site |
 | `AMIO_FORCE_NCZARR` | OFF | Skip TensorStore; use NCZarr fallback |
+| `AMIO_LIBRARY_TYPE` | SHARED | `SHARED` builds `libamio.so`; `STATIC` builds `libamio.a` for a host that links everything into one static executable, and makes the LOGS built from this checkout static too unless `LOGS_LIBRARY_TYPE` says otherwise |
 | `AMIO_HAS_TENSORSTORE` | Auto | Auto-detected; set OFF to force NCZarr |
 
 ### Docker (Development Container)
