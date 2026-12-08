@@ -314,10 +314,12 @@ amio_err_t ConfigLoader::validate(const Config &config, ValidationError &error_o
         return AMIO_ERR_MANIFEST_INVALID;
     }
 
-    // prefetch.depth [1, 1024]
-    if (config.prefetch.depth < kMinPrefetchDepth || config.prefetch.depth > kMaxPrefetchDepth) {
+    // prefetch.depth [0, 1024]; 0 turns look-ahead off.  kMinPrefetchDepth is
+    // 0, so only the upper bound needs a check (a negative manifest value
+    // arrives here as a huge unsigned one and fails it).
+    if (config.prefetch.depth > kMaxPrefetchDepth) {
         error_out.field_path = "prefetch.depth";
-        error_out.message = "depth must be in [1, 1024], got " + std::to_string(config.prefetch.depth);
+        error_out.message = "depth must be in [0, 1024] (0 turns look-ahead off), got " + std::to_string(config.prefetch.depth);
         return AMIO_ERR_MANIFEST_INVALID;
     }
 
@@ -420,6 +422,18 @@ amio_err_t ConfigLoader::populate_from_conf(const conf::Config &manifest, Config
 
         current_key = "staging_pool.max_buffer_count";
         if (manifest.has(current_key)) config_out.staging_pool.max_buffer_count = static_cast<std::size_t>(manifest.get_int(current_key));
+
+        // Optional: absent keeps every released buffer's storage (the default).
+        current_key = "staging_pool.max_idle_bytes";
+        if (manifest.has(current_key)) {
+            const auto idle_bytes = manifest.get_int(current_key);
+            if (idle_bytes < 0) {
+                error_out.field_path = std::string(current_key);
+                error_out.message = "max_idle_bytes must be >= 0, got " + std::to_string(idle_bytes);
+                return AMIO_ERR_MANIFEST_INVALID;
+            }
+            config_out.staging_pool.max_idle_bytes = static_cast<std::size_t>(idle_bytes);
+        }
 
         // -- Worker pool --
         current_key = "worker_pool.threads";
@@ -615,6 +629,10 @@ std::string ConfigLoader::serialize(const Config &config) {
     out << "  buffer_count: " << config.staging_pool.buffer_count << "\n";
     out << "  buffer_capacity_bytes: " << config.staging_pool.buffer_capacity_bytes << "\n";
     out << "  max_buffer_count: " << config.staging_pool.max_buffer_count << "\n";
+    // Written only when set: the default is "keep all", which has no manifest value.
+    if (config.staging_pool.max_idle_bytes != StagingPoolConfig::kKeepAllIdleBytes) {
+        out << "  max_idle_bytes: " << config.staging_pool.max_idle_bytes << "\n";
+    }
 
     out << "worker_pool:\n";
     out << "  threads: " << config.worker_pool.threads << "\n";

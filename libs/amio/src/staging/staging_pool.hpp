@@ -36,6 +36,13 @@
 //   * Buffer release on worker task completion (R3.10) and on
 //     `release_view` for read paths (R5.6, R5.9).
 //
+//   * An optional bound on idle storage (`max_idle_bytes`).  A released
+//     buffer keeps its storage for the next acquire by default; with a
+//     bound, release frees the storage of free buffers, largest first,
+//     until what they keep fits.  With 0 the pool holds memory only
+//     while a task or a view holds a buffer, which is what a host that
+//     reads rarely and wants the memory back between reads asks for.
+//
 //   * Memory ownership is exclusively the pool's; Memory_View
 //     instances handed out are non-owning views.
 //
@@ -124,6 +131,10 @@ class StagingPool {
     static constexpr std::int64_t kMaxTimeoutMs = 60'000;
     static constexpr std::int64_t kDefaultTimeoutMs = 5'000;
 
+    // max_idle_bytes value that keeps every released buffer's storage (the
+    // default): a free buffer stays committed for the next acquire.
+    static constexpr std::size_t kKeepAllIdleBytes = static_cast<std::size_t>(-1);
+
     // Slot-count policy.  Grow (default) auto-appends slots on exhaustion
     // up to max_buffer_count; Bounded keeps the historical hard limit.
     enum class GrowMode : bool { Bounded = false, Grow = true };
@@ -148,8 +159,17 @@ class StagingPool {
     //   mode == Bounded: `max_buffer_count` is ignored; the pool never
     //                    exceeds `buffer_count` slots and an exhausted
     //                    pool times out to backpressure (R2.6).
+    //
+    // `max_idle_bytes` bounds the storage kept on buffers nobody holds.  A
+    // released buffer normally keeps its storage for the next acquire; when
+    // the storage of all free buffers together exceeds this bound, release
+    // frees free buffers' storage, largest first, until it fits.  0 frees
+    // every buffer's storage as soon as it is released, so the pool holds
+    // memory only while a task or a view holds a buffer.  The default,
+    // kKeepAllIdleBytes, never frees.  Buffers in use are never touched.
     StagingPool(std::size_t buffer_count, std::size_t buffer_capacity, std::int64_t timeout_ms, std::size_t max_buffer_count,
-                GrowMode mode = GrowMode::Grow, std::size_t max_retained_bytes = static_cast<std::size_t>(-1));
+                GrowMode mode = GrowMode::Grow, std::size_t max_retained_bytes = static_cast<std::size_t>(-1),
+                std::size_t max_idle_bytes = kKeepAllIdleBytes);
 
     // Non-copyable, non-movable (owns raw memory).
     StagingPool(const StagingPool &) = delete;
@@ -221,6 +241,15 @@ class StagingPool {
         return max_retained_bytes_;
     }
 
+    /** Return the most storage the pool keeps on free buffers; kKeepAllIdleBytes when unbounded. */
+    std::size_t max_idle_bytes() const noexcept {
+        return max_idle_bytes_;
+    }
+
+    // idle_committed_bytes -- byte storage currently committed on free
+    // buffers (those no task or view holds).  Diagnostics / tests only.
+    std::size_t idle_committed_bytes() const noexcept;
+
     // allocated_buffer_count -- number of buffers whose storage has been
     // committed (data != nullptr).  Diagnostics / tests only.
     std::size_t allocated_buffer_count() const noexcept;
@@ -244,6 +273,10 @@ class StagingPool {
     // .capacity_bytes.
     bool ensure_storage(std::size_t buf_idx, std::size_t required_bytes);
 
+    // Free the storage of free buffers, largest first, until what the free
+    // list keeps committed fits max_idle_bytes_.  Caller must hold mu_.
+    void trim_idle();
+
     mutable std::mutex mu_;
     std::condition_variable cv_;
 
@@ -266,6 +299,7 @@ class StagingPool {
     std::int64_t timeout_ms_;
     GrowMode grow_mode_;
     std::size_t max_retained_bytes_;
+    std::size_t max_idle_bytes_;
     bool grow_warned_ = false;  // one-time WARN past the configured count
 };
 

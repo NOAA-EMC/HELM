@@ -168,8 +168,8 @@ struct Arbitrary<amio::detail::Config> {
                 cfg.worker_pool.numa_domain = *gen::inRange(0, 8);
             }
 
-            // Prefetch: depth [1, 1024], read_timeout_s [1, 3600]
-            cfg.prefetch.depth = *gen::inRange<std::size_t>(1, 1025);
+            // Prefetch: depth [0, 1024], read_timeout_s [1, 3600]
+            cfg.prefetch.depth = *gen::inRange<std::size_t>(0, 1025);
             cfg.prefetch.read_timeout_s = *gen::inRange<std::size_t>(1, 3601);
 
             // Staging timeout [1, 60000] ms
@@ -324,7 +324,7 @@ inline rc::Gen<amio::detail::Config> genInvalidManifest() {
             }
             case 3: {
                 // prefetch depth out of range
-                static const std::vector<std::size_t> bad_depths = {0, 1025, 5000};
+                static const std::vector<std::size_t> bad_depths = {1025, 5000, 100000};
                 cfg.prefetch.depth = *rc::gen::elementOf(bad_depths);
                 break;
             }

@@ -106,8 +106,7 @@ TEST_CASE("PBT infrastructure: Arbitrary<Config> generates valid manifests", "[p
         RC_ASSERT(cfg.worker_pool.threads <= 256);
 
         // Prefetch ranges.
-        RC_ASSERT(cfg.prefetch.depth >= 1);
-        RC_ASSERT(cfg.prefetch.depth <= 1024);
+        RC_ASSERT(cfg.prefetch.depth <= 1024);  // 0 (no look-ahead) is valid
         RC_ASSERT(cfg.prefetch.read_timeout_s >= 1);
         RC_ASSERT(cfg.prefetch.read_timeout_s <= 3600);
 
