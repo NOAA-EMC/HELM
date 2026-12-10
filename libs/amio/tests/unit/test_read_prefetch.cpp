@@ -386,10 +386,10 @@ void test_depth_clamping() {
     StagingPool pool(16, 1024, 5000);
     MockBackendDriver driver;
 
-    // Depth below minimum (0) should be clamped to 1.
+    // Depth 0 is a value of its own (no look-ahead), not clamped to 1.
     {
         PrefetchQueue pq(0, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
-        assert(pq.depth() == 1);
+        assert(pq.depth() == 0);
     }
 
     // Depth above maximum (2000) should be clamped to 1024.
@@ -557,6 +557,148 @@ void test_bbox_mismatch_refetches() {
     std::cout << "PASSED\n";
 }
 
+// ---------------------------------------------------------------
+// Tests: depth 0 turns look-ahead off.  A record is fetched when the
+// host asks for it and nothing is staged ahead, so between reads the
+// queue holds no staging buffer at all.
+// ---------------------------------------------------------------
+void test_depth_zero_fetches_only_the_requested_timestep() {
+    std::cout << "  test_depth_zero_fetches_only_the_requested_timestep... ";
+
+    StagingPool pool(4, 1024, 5000);
+    MockBackendDriver driver;
+    PrefetchQueue pq(0, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
+
+    // An explicit warm-up schedules nothing.
+    pq.schedule_initial();
+    assert(driver.read_count() == 0);
+    assert(pq.completed_count() == 0);
+
+    // The first read fetches exactly the record asked for.
+    StagingBuffer *buf = nullptr;
+    assert(pq.get_buffer(3, nullptr, &buf) == AMIO_OK);
+    assert(buf != nullptr);
+    assert(buf->data[0] == std::byte{3});
+    assert(driver.read_count() == 1);
+    assert(driver.last_timestep() == 3);
+    assert(pq.completed_count() == 0);
+    assert(pq.pending_count() == 0);
+
+    // The replenish step after a read fetches nothing: no T + depth record,
+    // and in particular not the record just read a second time.
+    pq.schedule_next(3);
+    assert(driver.read_count() == 1);
+    assert(pq.completed_count() == 0);
+    assert(pq.pending_count() == 0);
+
+    // The view's buffer is the only one in use; once released the queue holds none.
+    assert(pool.free_buffer_count() == pool.total_buffer_count() - 1);
+    pool.release(buf);
+    assert(pool.free_buffer_count() == pool.total_buffer_count());
+
+    // The next record is read when asked for, and only then.
+    buf = nullptr;
+    assert(pq.get_buffer(4, nullptr, &buf) == AMIO_OK);
+    assert(buf != nullptr);
+    assert(buf->data[0] == std::byte{4});
+    assert(driver.read_count() == 2);
+    assert(driver.last_timestep() == 4);
+    pq.schedule_next(4);
+    assert(driver.read_count() == 2);
+    pool.release(buf);
+
+    // The last record: nothing beyond it is touched.
+    buf = nullptr;
+    assert(pq.get_buffer(9, nullptr, &buf) == AMIO_OK);
+    assert(buf->data[0] == std::byte{9});
+    pq.schedule_next(9);
+    assert(driver.read_count() == 3);
+    pool.release(buf);
+    assert(pool.free_buffer_count() == pool.total_buffer_count());
+
+    std::cout << "PASSED\n";
+}
+
+void test_depth_zero_reads_the_requested_selection() {
+    std::cout << "  test_depth_zero_reads_the_requested_selection... ";
+
+    StagingPool pool(4, 4096, 5000);
+    MockBackendDriver driver;
+    PrefetchQueue pq(0, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
+
+    amio_bbox_t bbox{};
+    bbox.rank = 1;
+    bbox.offsets[0] = 16;
+    bbox.extents[0] = 64;
+    bbox.strides[0] = 1;
+
+    StagingBuffer *buf = nullptr;
+    assert(pq.get_buffer(2, &bbox, &buf) == AMIO_OK);
+    assert(buf != nullptr);
+    assert(buf->used_bytes == 64 * 4);
+    assert(driver.read_count() == 1);
+    assert(driver.bbox_read_count() == 1);
+    pq.schedule_next(2);
+    assert(driver.read_count() == 1);
+    pool.release(buf);
+
+    // The same record under another selection is a fresh read of that selection.
+    amio_bbox_t other = bbox;
+    other.extents[0] = 32;
+    buf = nullptr;
+    assert(pq.get_buffer(2, &other, &buf) == AMIO_OK);
+    assert(buf->used_bytes == 32 * 4);
+    assert(driver.read_count() == 2);
+    assert(driver.bbox_read_count() == 2);
+    pool.release(buf);
+    assert(pq.completed_count() == 0);
+    assert(pool.free_buffer_count() == pool.total_buffer_count());
+
+    std::cout << "PASSED\n";
+}
+
+// With depth 0 and an idle bound of 0 on the pool, a read leaves no staging
+// memory behind once its buffer is released.
+void test_depth_zero_with_idle_bound_zero_leaves_nothing_committed() {
+    std::cout << "  test_depth_zero_with_idle_bound_zero_leaves_nothing_committed... ";
+
+    StagingPool pool(2, 1024, 5000, 8, StagingPool::GrowMode::Grow, static_cast<std::size_t>(-1), /*max_idle_bytes=*/0);
+    MockBackendDriver driver;
+    PrefetchQueue pq(0, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
+
+    for (std::int64_t t = 0; t < 3; ++t) {
+        StagingBuffer *buf = nullptr;
+        assert(pq.get_buffer(t, nullptr, &buf) == AMIO_OK);
+        assert(pool.committed_bytes() == 1024);
+        pq.schedule_next(t);
+        pool.release(buf);
+        assert(pool.committed_bytes() == 0);
+    }
+    assert(driver.read_count() == 3);
+
+    std::cout << "PASSED\n";
+}
+
+// For contrast, and to pin what the idle bound does not change: with a
+// look-ahead depth of 1 the queue holds the next record between reads.
+void test_depth_one_holds_one_record_between_reads() {
+    std::cout << "  test_depth_one_holds_one_record_between_reads... ";
+
+    StagingPool pool(2, 1024, 5000, 8, StagingPool::GrowMode::Grow, static_cast<std::size_t>(-1), /*max_idle_bytes=*/0);
+    MockBackendDriver driver;
+    PrefetchQueue pq(1, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
+
+    StagingBuffer *buf = nullptr;
+    assert(pq.get_buffer(0, nullptr, &buf) == AMIO_OK);
+    pq.schedule_next(0);
+    pool.release(buf);
+    assert(driver.read_count() == 2);        // record 0 and the look-ahead record 1
+    assert(pq.completed_count() == 1);       // record 1 waits in the queue
+    assert(pool.committed_bytes() == 1024);  // and holds its buffer; the released one was freed
+
+    std::cout << "PASSED\n";
+}
+
 }  // namespace test
 }  // namespace amio::detail
 
@@ -576,6 +718,10 @@ int main() {
     amio::detail::test::test_bbox_latch_applies_to_lookahead();
     amio::detail::test::test_first_touch_kickoff_starts_at_timestep();
     amio::detail::test::test_bbox_mismatch_refetches();
+    amio::detail::test::test_depth_zero_fetches_only_the_requested_timestep();
+    amio::detail::test::test_depth_zero_reads_the_requested_selection();
+    amio::detail::test::test_depth_zero_with_idle_bound_zero_leaves_nothing_committed();
+    amio::detail::test::test_depth_one_holds_one_record_between_reads();
 
     std::cout << "\nAll read prefetch path tests PASSED.\n";
     return 0;

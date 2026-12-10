@@ -6,7 +6,8 @@
 # Provides imported targets for downstream consumers:
 #
 #   AMIO::public_headers   - INTERFACE target; C99-only include path.
-#   AMIO::amio_core        - SHARED libamio.so; the FFI runtime.
+#   AMIO::amio_core        - the FFI runtime: SHARED libamio.so, or libamio.a
+#                            when built with AMIO_LIBRARY_TYPE=STATIC.
 #   AMIO::amio_fortran     - STATIC Fortran iso_c_binding wrapper.
 #
 # Consumers should write:
@@ -17,7 +18,8 @@
 # and need not specify any include path, link path, or compile flag
 # manually (R13.1).  Backend driver targets (driver_netcdf,
 # driver_zarr, driver_grib2) are PRIVATE to libamio and are NOT
-# exposed by this config (R4.8, R13.6).
+# exposed by this config (R4.8, R13.6), except as link dependencies of
+# a static AMIO::amio_core.
 ####################################################################
 
 include(CMakeFindDependencyMacro)

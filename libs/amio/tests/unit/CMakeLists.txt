@@ -1192,6 +1192,23 @@ if(netCDF_FOUND AND MPI_C_FOUND)
 endif()
 
 # ####################################################################################################################################################
+# test_static_driver_registration
+#
+# Static libamio only (AMIO_LIBRARY_TYPE=STATIC).  Of AMIO it links AMIO::amio_core alone -- no driver archive, no `--whole-archive` -- and requires
+# the netcdf4, zarr3 and grib2 keys in the backend factory.  Pins the strong driver references of backend_factory.cpp, without which a static consumer
+# links cleanly and then fails at its first open with AMIO_ERR_UNKNOWN_BACKEND.
+# ####################################################################################################################################################
+get_target_property(_amio_core_type amio_core TYPE)
+if(_amio_core_type STREQUAL "STATIC_LIBRARY")
+    add_executable(test_static_driver_registration test_static_driver_registration.cpp)
+    target_include_directories(test_static_driver_registration PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    # HELM::CONF is named for conf/config.hpp, which backend_driver.hpp includes; it is not an AMIO driver.
+    target_link_libraries(test_static_driver_registration PRIVATE AMIO::public_headers AMIO::amio_core HELM::CONF)
+    add_test(NAME unit.static_driver_registration COMMAND test_static_driver_registration)
+    set_tests_properties(unit.static_driver_registration PROPERTIES LABELS "unit;static" TIMEOUT 60)
+endif()
+
+# ####################################################################################################################################################
 # HELM Dependencies for worker-pool & exception-bridge test targets
 #
 # These targets compile `exception_bridge.cpp` and other private files directly into themselves. When MPI/HELM is found, these implementation files

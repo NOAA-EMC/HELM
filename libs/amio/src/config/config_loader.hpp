@@ -26,7 +26,8 @@
 //       buffer_count      [1, 4096]
 //       buffer_capacity   [1, 1 GiB]
 //       threads           [0, 256] (0 selects synchronous writes)
-//       prefetch.depth    [1, 1024]
+//       prefetch.depth    [0, 1024] (0 turns look-ahead off)
+//       max_idle_bytes    >= 0 (optional; absent keeps all idle storage)
 //       read_timeout_s    [1, 3600]
 //       staging_timeout_ms[1, 60000]
 //   * Enforcement of lossless-codec allow-list (R11.6, R11.7).
@@ -78,10 +79,17 @@ namespace amio::detail {
 // [1, 4096], default kMaxBufferCount) so an under-provisioned count can
 // never crash a host model with AMIO_ERR_STAGING_BACKPRESSURE; set
 // max_buffer_count == buffer_count to keep the pool strictly bounded.
+//
+// max_idle_bytes bounds the storage the pool keeps on buffers nobody holds
+// (see StagingPool).  The default keeps every released buffer's storage for
+// the next acquire; 0 frees a buffer's storage as soon as it is released.
 struct StagingPoolConfig {
-    std::size_t buffer_count = 16;                // [1, 4096]
-    std::size_t buffer_capacity_bytes = 1048576;  // [1, 1 GiB] (default 1 MiB)
-    std::size_t max_buffer_count = 4096;          // [buffer_count, 4096]
+    static constexpr std::size_t kKeepAllIdleBytes = static_cast<std::size_t>(-1);
+
+    std::size_t buffer_count = 16;                   // [1, 4096]
+    std::size_t buffer_capacity_bytes = 1048576;     // [1, 1 GiB] (default 1 MiB)
+    std::size_t max_buffer_count = 4096;             // [buffer_count, 4096]
+    std::size_t max_idle_bytes = kKeepAllIdleBytes;  // >= 0; absent from the manifest == keep all
 };
 
 /** @brief Manifest worker settings; zero threads selects synchronous writes without a worker pool. */
@@ -93,7 +101,7 @@ struct WorkerPoolCfg {
 
 // PrefetchConfig -- look-ahead prefetch settings.
 struct PrefetchConfig {
-    std::size_t depth = 4;            // [1, 1024]
+    std::size_t depth = 4;            // [0, 1024]; 0 == no look-ahead
     std::size_t read_timeout_s = 60;  // [1, 3600]
 };
 
@@ -197,7 +205,7 @@ class ConfigLoader {
     static constexpr std::size_t kMaxBufferCapacity = 1'073'741'824;  // 1 GiB
     static constexpr std::size_t kMinThreads = 0;
     static constexpr std::size_t kMaxThreads = 256;
-    static constexpr std::size_t kMinPrefetchDepth = 1;
+    static constexpr std::size_t kMinPrefetchDepth = 0;  // 0 == no look-ahead
     static constexpr std::size_t kMaxPrefetchDepth = 1024;
     static constexpr std::size_t kMinReadTimeoutS = 1;
     static constexpr std::size_t kMaxReadTimeoutS = 3600;
@@ -261,7 +269,8 @@ class ConfigLoader {
 // ===================================================================
 
 inline bool operator==(const StagingPoolConfig &a, const StagingPoolConfig &b) {
-    return a.buffer_count == b.buffer_count && a.buffer_capacity_bytes == b.buffer_capacity_bytes && a.max_buffer_count == b.max_buffer_count;
+    return a.buffer_count == b.buffer_count && a.buffer_capacity_bytes == b.buffer_capacity_bytes && a.max_buffer_count == b.max_buffer_count &&
+           a.max_idle_bytes == b.max_idle_bytes;
 }
 
 inline bool operator==(const WorkerPoolCfg &a, const WorkerPoolCfg &b) {

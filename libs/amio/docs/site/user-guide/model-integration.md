@@ -128,6 +128,20 @@ I/O:     [fetch t=0,1,2,3] [fetch t=4] [fetch t=5] ...
                            ↑ returned instantly (cached)
 ```
 
+Look-ahead costs memory: every variable you read keeps `prefetch.depth`
+records staged between reads. A model that reads a record only now and
+then (monthly or hourly inputs behind a short time step) can set
+`prefetch.depth: 0`. AMIO then fetches a record when `amio_read` asks
+for it and stages nothing ahead, so a variable holds a staging buffer
+only while one of its views is outstanding.
+
+A released staging buffer keeps its storage for the next read by
+default. `staging_pool.max_idle_bytes` bounds that: when the storage of
+all free buffers together exceeds it, AMIO frees free buffers' storage,
+largest first, until it fits. With `max_idle_bytes: 0` and
+`prefetch.depth: 0` a dataset holds no staging memory between reads, at
+the price of one allocation per read.
+
 ### Selective Reads (Bounding Box)
 
 For regional models or domain decomposition, use a bounding box to read
@@ -340,5 +354,6 @@ codec:
 | `buffer_count` | Concurrency headroom | 2× max overlapping writes |
 | `buffer_capacity_bytes` | Max single-field size | ≥ largest variable payload |
 | `worker_pool.threads` | I/O parallelism | 2–4 for local disk, 4–8 for cloud |
-| `prefetch.depth` | Read look-ahead | 4–16 depending on access pattern |
+| `prefetch.depth` | Read look-ahead | 4–16 depending on access pattern; 0 for none (reads on demand, least memory) |
+| `staging_pool.max_idle_bytes` | Storage kept on released buffers | Unset keeps all (fastest); 0 frees on release (least memory) |
 | `staging_timeout_ms` | Backpressure patience | 5000–30000 ms |

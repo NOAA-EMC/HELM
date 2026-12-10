@@ -29,6 +29,10 @@
 //   * When a buffer is released while another thread is waiting,
 //     the waiting thread wakes and acquires it (Bounded pool).
 //   * Generation counter (seq) increments on each acquire.
+//   * max_idle_bytes bounds the storage kept on free buffers: release
+//     frees free buffers' storage, largest first, down to the bound;
+//     0 leaves nothing committed once every buffer is released; the
+//     default keeps everything; buffers in use are never touched.
 
 #include <atomic>
 #include <cassert>
@@ -493,6 +497,102 @@ void test_retained_byte_ceiling_bounds_and_reclaims_free_capacity() {
     pool.release(grown);
 }
 
+// ---- Tests: max_idle_bytes bounds the storage kept on free buffers ----
+
+constexpr std::size_t kNoRetainedCeiling = static_cast<std::size_t>(-1);
+
+void test_idle_bound_default_keeps_released_storage() {
+    StagingPool pool(2, 1024, 100);
+    EXPECT_TRUE(pool.max_idle_bytes() == StagingPool::kKeepAllIdleBytes, "the default idle bound keeps everything");
+    EXPECT_TRUE(pool.idle_committed_bytes() == 0, "nothing is committed, idle or not, before the first acquire");
+
+    StagingBuffer *big = pool.acquire(8192);
+    EXPECT_TRUE(big != nullptr, "an oversized acquire succeeds");
+    EXPECT_TRUE(pool.idle_committed_bytes() == 0, "a held buffer is not idle");
+    pool.release(big);
+    EXPECT_TRUE(pool.committed_bytes() == 8192, "by default a released buffer keeps its storage");
+    EXPECT_TRUE(pool.idle_committed_bytes() == 8192, "and that storage is what the pool holds idle");
+}
+
+void test_idle_bound_zero_frees_storage_on_release() {
+    StagingPool pool(2, 1024, 100, 8, StagingPool::GrowMode::Grow, kNoRetainedCeiling, /*max_idle_bytes=*/0);
+    EXPECT_TRUE(pool.max_idle_bytes() == 0, "the idle bound is the one given");
+
+    StagingBuffer *big = pool.acquire(8192);
+    EXPECT_TRUE(big != nullptr && big->data != nullptr, "an oversized acquire succeeds");
+    EXPECT_TRUE(pool.committed_bytes() == 8192, "the held buffer is committed at the requested size");
+    pool.release(big);
+
+    EXPECT_TRUE(pool.committed_bytes() == 0, "with an idle bound of 0 the released buffer's storage is freed");
+    EXPECT_TRUE(pool.idle_committed_bytes() == 0, "nothing is held idle");
+    EXPECT_TRUE(pool.allocated_buffer_count() == 0, "no buffer has storage once all are released");
+    EXPECT_TRUE(pool.free_buffer_count() == 2, "the slot itself goes back on the free list");
+    EXPECT_TRUE(pool.total_buffer_count() == 2, "freeing storage does not remove slots");
+
+    // The slot is usable again: storage is committed afresh, at the size asked for.
+    StagingBuffer *again = pool.acquire(2048);
+    EXPECT_TRUE(again != nullptr && again->data != nullptr, "a buffer whose storage was freed can be acquired again");
+    EXPECT_TRUE(again->capacity_bytes >= 2048, "it is committed at least at the requested size");
+    EXPECT_TRUE(pool.committed_bytes() == 2048, "and not at the size it had before it was freed");
+    std::memset(again->data, 0x5A, 2048);
+    pool.release(again);
+    EXPECT_TRUE(pool.committed_bytes() == 0, "and is freed again on release");
+}
+
+void test_idle_bound_frees_largest_first_down_to_the_bound() {
+    StagingPool pool(3, 1024, 100, 8, StagingPool::GrowMode::Grow, kNoRetainedCeiling, /*max_idle_bytes=*/4096);
+    StagingBuffer *a = pool.acquire(4096);
+    StagingBuffer *b = pool.acquire(2048);
+    StagingBuffer *c = pool.acquire(1024);
+    EXPECT_TRUE(a != nullptr && b != nullptr && c != nullptr, "three buffers acquired");
+    EXPECT_TRUE(pool.committed_bytes() == 4096 + 2048 + 1024, "all three committed at their sizes");
+
+    pool.release(a);
+    EXPECT_TRUE(pool.idle_committed_bytes() == 4096, "idle storage exactly at the bound is kept");
+    EXPECT_TRUE(pool.committed_bytes() == 4096 + 2048 + 1024, "nothing freed while within the bound");
+
+    pool.release(b);
+    // Idle would be 4096 + 2048 > 4096: the largest idle buffer (4096) is freed, leaving 2048.
+    EXPECT_TRUE(pool.idle_committed_bytes() == 2048, "over the bound, the largest idle buffer is freed first");
+    EXPECT_TRUE(pool.committed_bytes() == 2048 + 1024, "the freed storage is no longer committed");
+
+    pool.release(c);
+    EXPECT_TRUE(pool.idle_committed_bytes() == 2048 + 1024, "idle storage within the bound is kept");
+    EXPECT_TRUE(pool.allocated_buffer_count() == 2, "two free buffers keep their storage");
+    EXPECT_TRUE(pool.free_buffer_count() == 3, "all three slots are free");
+
+    // A kept buffer is reused without a new commit.
+    StagingBuffer *reused = pool.acquire(2048);
+    EXPECT_TRUE(reused != nullptr && reused->capacity_bytes == 2048, "a kept idle buffer that fits is reused");
+    EXPECT_TRUE(pool.committed_bytes() == 2048 + 1024, "reuse commits nothing new");
+    pool.release(reused);
+}
+
+void test_idle_bound_never_touches_held_buffers() {
+    StagingPool pool(2, 1024, 100, 8, StagingPool::GrowMode::Grow, kNoRetainedCeiling, /*max_idle_bytes=*/0);
+    StagingBuffer *held = pool.acquire(4096);
+    StagingBuffer *other = pool.acquire(4096);
+    EXPECT_TRUE(held != nullptr && other != nullptr, "two buffers acquired");
+    std::memset(held->data, 0x3C, 4096);
+    std::byte *held_data = held->data;
+
+    pool.release(other);
+    EXPECT_TRUE(pool.committed_bytes() == 4096, "only the released buffer's storage is freed");
+    EXPECT_TRUE(held->data == held_data && held->capacity_bytes == 4096, "the held buffer keeps its storage");
+    bool intact = true;
+    for (std::size_t i = 0; i < 4096; ++i) {
+        if (held->data[i] != std::byte{0x3C}) intact = false;
+    }
+    EXPECT_TRUE(intact, "and its contents");
+
+    // A buffer with a second reference is still held after one release.
+    pool.add_ref(held);
+    pool.release(held);
+    EXPECT_TRUE(pool.committed_bytes() == 4096, "a buffer another view still references is not freed");
+    pool.release(held);
+    EXPECT_TRUE(pool.committed_bytes() == 0, "it is freed when the last reference goes");
+}
+
 }  // namespace
 
 int main() {
@@ -512,6 +612,10 @@ int main() {
     test_growth_preserves_outstanding_pointers();
     test_concurrent_acquire_release();
     test_retained_byte_ceiling_bounds_and_reclaims_free_capacity();
+    test_idle_bound_default_keeps_released_storage();
+    test_idle_bound_zero_frees_storage_on_release();
+    test_idle_bound_frees_largest_first_down_to_the_bound();
+    test_idle_bound_never_touches_held_buffers();
 
     std::fprintf(stdout, "test_staging_pool: passed=%d failed=%d\n", g_result.passed, g_result.failed);
 

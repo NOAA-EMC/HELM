@@ -131,6 +131,31 @@ jobs:
             ctest -L examples --output-on-failure --timeout 120
           '
 
+      # ── Stage 3b: Static library kind ────────────────────────────────────
+      # A host model that links its components into one executable takes
+      # libamio.a and liblogs.a. AMIO_LIBRARY_TYPE=STATIC also makes the LOGS
+      # that AMIO builds from this checkout static, so the build tree must
+      # hold no shared amio or logs library. unit.static_driver_registration
+      # exists only in this build: of AMIO it links libamio.a alone and
+      # requires all three backend drivers.
+      - name: "Stage 3b: Static libamio and liblogs"
+        run: |
+          docker compose exec -T helm-dev bash -lc '
+            set -e
+            cmake -S libs/amio -B /tmp/build-static -GNinja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DAMIO_LIBRARY_TYPE=STATIC \
+              -DAMIO_BUILD_TESTING=ON \
+              -DAMIO_FORCE_NCZARR=ON \
+              -DCMAKE_PREFIX_PATH=/opt/helm
+            cmake --build /tmp/build-static --parallel $(nproc)
+            if find /tmp/build-static -name "libamio*.so*" -o -name "liblogs*.so*" | grep .; then
+              echo "a static build produced a shared amio or logs library" >&2
+              exit 1
+            fi
+            cd /tmp/build-static && ctest -L "header_isolation|unit" --output-on-failure --timeout 120
+          '
+
       # ── Stage 4: Property-based tests ─────────────────────────────────────
       # Each pbt test self-configures RC_PARAMS=max_success=100 via its ctest
       # ENVIRONMENT property, so no shell RC_PARAMS override is needed here.

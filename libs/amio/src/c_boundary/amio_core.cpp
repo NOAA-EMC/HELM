@@ -136,9 +136,9 @@ amio_status_t init_from_config(const Config &cfg, amio_core_handle *out_core) {
 
         const auto staging_budget = cfg.evolution.enabled ? cfg.evolution.budgets.staging_bytes : static_cast<std::size_t>(-1);
         const auto staging_capacity = std::min(cfg.staging_pool.buffer_capacity_bytes, staging_budget);
-        core->staging_pool =
-            std::make_unique<StagingPool>(cfg.staging_pool.buffer_count, staging_capacity, static_cast<std::int64_t>(cfg.staging_timeout_ms),
-                                          cfg.staging_pool.max_buffer_count, StagingPool::GrowMode::Grow, staging_budget);
+        core->staging_pool = std::make_unique<StagingPool>(cfg.staging_pool.buffer_count, staging_capacity,
+                                                           static_cast<std::int64_t>(cfg.staging_timeout_ms), cfg.staging_pool.max_buffer_count,
+                                                           StagingPool::GrowMode::Grow, staging_budget, cfg.staging_pool.max_idle_bytes);
 
         if (cfg.worker_pool.threads > 0) {
             WorkerPoolConfig wp{};
