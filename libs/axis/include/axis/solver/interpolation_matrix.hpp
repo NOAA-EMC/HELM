@@ -199,8 +199,7 @@ class InterpolationMatrix {
         const auto n_nz = nnz();
         const auto n_rows = n_dst_;
         constexpr auto max_index = static_cast<std::size_t>(std::numeric_limits<index_t>::max());
-        if (n_nz > max_index || n_rows > max_index || n_src_ > max_index)
-            throw std::invalid_argument("matrix exceeds CSR index range");
+        if (n_nz > max_index || n_rows > max_index || n_src_ > max_index) throw std::invalid_argument("matrix exceeds CSR index range");
         if (factor_row_.extent(0) != n_nz || factor_col_.extent(0) != n_nz)
             throw std::invalid_argument("COO index array lengths must match the weight count");
 
@@ -390,7 +389,6 @@ class InterpolationMatrix {
     }
 
     kk_crs_matrix_t kk_crs_matrix_;
-
 };
 
 }  // namespace axis::solver

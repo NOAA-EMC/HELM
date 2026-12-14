@@ -171,8 +171,8 @@ const T *aligned_point_data(const T *data, std::size_t size, std::vector<T> &scr
 
 inline axis::solver::PointSetView point_set_view(nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> ids,
                                                  nb::ndarray<nb::numpy, const double, nb::ndim<2>, nb::device::cpu> coordinates,
-                                                 axis::topology::CoordinateSystem coordinate_system,
-                                                 std::vector<axis::index_t> &id_scratch, std::vector<double> &coordinate_scratch) {
+                                                 axis::topology::CoordinateSystem coordinate_system, std::vector<axis::index_t> &id_scratch,
+                                                 std::vector<double> &coordinate_scratch) {
     if (ids.shape(0) > 1 && ids.stride(0) != 1) throw std::invalid_argument("point locator: point IDs must be contiguous");
     if (coordinates.shape(1) != 2 && coordinates.shape(1) != 3) throw std::invalid_argument("point locator: coordinates must have 2 or 3 columns");
     if (coordinates.shape(0) > 1 && coordinates.stride(0) != 1) throw std::invalid_argument("point locator: coordinates must be Fortran contiguous");
@@ -182,7 +182,8 @@ inline axis::solver::PointSetView point_set_view(nb::ndarray<nb::numpy, const ax
     const auto cols = coordinates.shape(1);
     const auto *points = aligned_point_data(coordinates.data(), python_exec::elements(rows, cols), coordinate_scratch);
     return {{aligned_point_data(ids.data(), ids.shape(0), id_scratch), ids.shape(0)},
-            axis::field_view<const double, 2>(points, rows, cols), coordinate_system};
+            axis::field_view<const double, 2>(points, rows, cols),
+            coordinate_system};
 }
 
 }  // namespace axis::python_detail
@@ -210,8 +211,8 @@ inline void bind_point_locator(nb::module_ &m) {
                     nb::gil_scoped_release release;
                     std::vector<axis::index_t> id_scratch;
                     std::vector<double> coordinate_scratch;
-                    return locator.locate(axis::python_detail::point_set_view(point_ids, coordinates, coordinate_system,
-                                                                             id_scratch, coordinate_scratch));
+                    return locator.locate(
+                        axis::python_detail::point_set_view(point_ids, coordinates, coordinate_system, id_scratch, coordinate_scratch));
                 }();
                 return axis::python_detail::point_results(locations);
             },

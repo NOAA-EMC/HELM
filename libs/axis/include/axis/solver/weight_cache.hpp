@@ -220,8 +220,7 @@ struct WeightCache {
         // Consume each byte count against the remaining buffer before multiplying.
         std::size_t remaining = buf_size - HEADER_SIZE;
         const auto consume = [&remaining](uint64_t count, std::size_t element_bytes) {
-            if (count > remaining / element_bytes)
-                throw std::runtime_error("axis::solver::WeightCache::deserialize: blob size mismatch");
+            if (count > remaining / element_bytes) throw std::runtime_error("axis::solver::WeightCache::deserialize: blob size mismatch");
             remaining -= static_cast<std::size_t>(count) * element_bytes;
         };
         consume(nnz, sizeof(double) + 2 * sizeof(index_t));

@@ -99,8 +99,7 @@ namespace axis::python_exec {
 
 template <typename T>
 void require_aligned(const T *data) {
-    if (reinterpret_cast<std::uintptr_t>(data) % alignof(T) != 0)
-        throw std::invalid_argument("array data must be aligned for its dtype");
+    if (reinterpret_cast<std::uintptr_t>(data) % alignof(T) != 0) throw std::invalid_argument("array data must be aligned for its dtype");
 }
 
 }  // namespace axis::python_exec
@@ -140,7 +139,8 @@ HostMesh make_regular_mesh(std::size_t ni, std::size_t nj, double lon_start, dou
 
 // ─── Helper: Build a projected mesh (e.g. Lambert Conformal) via PROJ ───────
 
-HostMesh make_projected_mesh(std::size_t ni, std::size_t nj, const std::string &proj_string, nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> center_x,
+HostMesh make_projected_mesh(std::size_t ni, std::size_t nj, const std::string &proj_string,
+                             nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> center_x,
                              nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> center_y) {
     ensure_kokkos();
 
@@ -163,7 +163,8 @@ HostMesh make_projected_mesh(std::size_t ni, std::size_t nj, const std::string &
 
 // ─── Helper: Build an unstructured UGRID mesh from arrays ───────────────────
 
-HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu> node_coords, nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>, nb::device::cpu> conn_offsets,
+HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu> node_coords,
+                         nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>, nb::device::cpu> conn_offsets,
                          nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>, nb::device::cpu> conn_indices, nb::object cell_mask = nb::none(),
                          axis::topology::CoordinateSystem coordinate_system = axis::topology::CoordinateSystem::SphericalDeg,
                          axis::topology::BoundaryModel boundary_model = axis::topology::BoundaryModel::Unspecified) {
@@ -180,8 +181,7 @@ HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device:
     Kokkos::View<double **, Kokkos::LayoutLeft, Kokkos::HostSpace> packed_coords("python_ugrid_coordinates", node_coords.shape(0),
                                                                                  node_coords.shape(1));
     for (std::size_t i = 0; i < node_coords.shape(0); ++i)
-        for (std::size_t d = 0; d < node_coords.shape(1); ++d)
-            packed_coords(i, d) = node_coords(i, d);
+        for (std::size_t d = 0; d < node_coords.shape(1); ++d) packed_coords(i, d) = node_coords(i, d);
     std::vector<axis::index_t> packed_offsets(conn_offsets.shape(0)), packed_indices(conn_indices.shape(0));
     for (std::size_t i = 0; i < packed_offsets.size(); ++i) packed_offsets[i] = conn_offsets(i);
     for (std::size_t i = 0; i < packed_indices.size(); ++i) packed_indices[i] = conn_indices(i);
@@ -217,8 +217,8 @@ HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device:
     return mesh;
 }
 
-HostMesh make_reduced_gaussian_mesh(nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> latitude_bounds, nb::list longitude_bounds_by_row, bool periodic,
-                                    double period, bool increasing, bool conforming) {
+HostMesh make_reduced_gaussian_mesh(nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> latitude_bounds, nb::list longitude_bounds_by_row,
+                                    bool periodic, double period, bool increasing, bool conforming) {
     ensure_kokkos();
     std::vector<double> latitudes(latitude_bounds.shape(0));
     for (std::size_t j = 0; j < latitude_bounds.shape(0); ++j) latitudes[j] = latitude_bounds(j);
@@ -422,8 +422,7 @@ const T *contiguous_ptr_or_pack(Input<T, 1> arr, std::vector<T> &scratch) {
 }
 
 inline std::size_t elements(std::size_t rows, std::size_t cols) {
-    if (cols && rows > std::numeric_limits<std::size_t>::max() / cols)
-        throw std::invalid_argument("array shape exceeds addressable size");
+    if (cols && rows > std::numeric_limits<std::size_t>::max() / cols) throw std::invalid_argument("array shape exceeds addressable size");
     return rows * cols;
 }
 
@@ -465,8 +464,8 @@ auto apply_1d(HostMatrix &matrix, Input<T, 1> src) {
 }
 
 template <typename Layout>
-void run_batch(const HostMatrix &matrix, const double *src, double *dst, const Layout &src_layout, const Layout &dst_layout,
-               bool nan_aware, double na_thres) {
+void run_batch(const HostMatrix &matrix, const double *src, double *dst, const Layout &src_layout, const Layout &dst_layout, bool nan_aware,
+               double na_thres) {
     using Src = Kokkos::View<const double **, Layout, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
     using Dst = Kokkos::View<double **, Layout, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
     if (nan_aware)
@@ -510,8 +509,8 @@ auto apply_2d(HostMatrix &matrix, Input<T, 2> src, bool nan_aware, double na_thr
         } else if (s0 > 0 && s1 > 0) {
             elements(n_src, s0);
             elements(n_vars, s1);
-            run_batch(matrix, src.data(), dst.get(), Kokkos::LayoutStride(n_src, s0, n_vars, s1),
-                      Kokkos::LayoutStride(n_dst, n_vars, n_vars, 1), nan_aware, na_thres);
+            run_batch(matrix, src.data(), dst.get(), Kokkos::LayoutStride(n_src, s0, n_vars, s1), Kokkos::LayoutStride(n_dst, n_vars, n_vars, 1),
+                      nan_aware, na_thres);
         } else {
             // Kokkos layouts use unsigned strides. Pack reversed and broadcast views.
             std::vector<double> packed(elements(n_src, n_vars));
@@ -527,8 +526,9 @@ template <typename T>
 void bind_apply(nb::module_ &m) {
     m.def("apply_weights", &apply_1d<T>, "matrix"_a, "src"_a);
     m.def("batch_apply", [](HostMatrix &matrix, Input<T, 2> src) { return apply_2d(matrix, src, false); }, "matrix"_a, "src"_a);
-    m.def("nan_batch_apply", [](HostMatrix &matrix, Input<T, 2> src, double na_thres) { return apply_2d(matrix, src, true, na_thres); },
-          "matrix"_a, "src"_a, "na_thres"_a);
+    m.def(
+        "nan_batch_apply", [](HostMatrix &matrix, Input<T, 2> src, double na_thres) { return apply_2d(matrix, src, true, na_thres); }, "matrix"_a,
+        "src"_a, "na_thres"_a);
 }
 
 }  // namespace axis::python_exec
@@ -623,8 +623,9 @@ NB_MODULE(axis_py, m) {
     nb::class_<axis::topology::StructuredGrid<Kokkos::HostSpace>>(m, "StructuredGrid")
         .def(
             "__init__",
-            [](axis::topology::StructuredGrid<Kokkos::HostSpace> *grid, std::size_t ni, std::size_t nj, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cx,
-               nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cy, axis::topology::CoordinateSystem coordinate_system) {
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> *grid, std::size_t ni, std::size_t nj,
+               nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cx, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cy,
+               axis::topology::CoordinateSystem coordinate_system) {
                 ensure_kokkos();
 
                 Kokkos::View<double *, Kokkos::HostSpace> cx_v("structured_grid_cx", cx.shape(0));
@@ -667,7 +668,8 @@ NB_MODULE(axis_py, m) {
             "weights"_a)
         // Copy the view handles and geometry settings while the GIL excludes setters.
         .def(
-            "to_unstructured", [](axis::topology::StructuredGrid<Kokkos::HostSpace> grid) {
+            "to_unstructured",
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> grid) {
                 nb::gil_scoped_release release;
                 return grid.to_unstructured();
             },
@@ -801,7 +803,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "triangulate_poly_cells",
-        [](nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> node_coords, nb::ndarray<const axis::index_t, nb::ndim<2>, nb::device::cpu> conn_raw,
+        [](nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> node_coords,
+           nb::ndarray<const axis::index_t, nb::ndim<2>, nb::device::cpu> conn_raw,
            nb::ndarray<const axis::index_t, nb::ndim<1>, nb::device::cpu> n_edges) -> nb::dict {
             ensure_kokkos();
 
@@ -859,7 +862,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "parse_scrip_bounds",
-        [](nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> lat_bnds, nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> lon_bnds) -> nb::dict {
+        [](nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> lat_bnds,
+           nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> lon_bnds) -> nb::dict {
             ensure_kokkos();
 
             const std::size_t n_cells = lat_bnds.shape(0);
@@ -981,8 +985,10 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "reconstruct_gradient",
-        [](nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> cell_values, nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> centroids,
-           nb::ndarray<const axis::index_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> adj_offsets, nb::ndarray<const axis::index_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> adj_indices,
+        [](nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> cell_values,
+           nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> centroids,
+           nb::ndarray<const axis::index_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> adj_offsets,
+           nb::ndarray<const axis::index_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> adj_indices,
            bool use_limiter) -> nb::ndarray<nb::numpy, double> {
             ensure_kokkos();
 
@@ -1181,8 +1187,7 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "check_conservation",
-        [](const HostMatrix &matrix, Input<double, 1> src_arr, Input<double, 1> dst_arr,
-           axis::solver::NormType norm_type) -> nb::dict {
+        [](const HostMatrix &matrix, Input<double, 1> src_arr, Input<double, 1> dst_arr, axis::solver::NormType norm_type) -> nb::dict {
             ensure_kokkos();
 
             if (src_arr.shape(0) != matrix.n_src() || dst_arr.shape(0) != matrix.n_dst())
@@ -1281,8 +1286,7 @@ NB_MODULE(axis_py, m) {
             if (frac_b.shape(0) != n) {
                 throw std::invalid_argument("dst and frac_b dimensions must match");
             }
-            if (n > 1 && dst_arr.stride(0) != 1)
-                throw std::invalid_argument("destination must be contiguous for in-place adjustment");
+            if (n > 1 && dst_arr.stride(0) != 1) throw std::invalid_argument("destination must be contiguous for in-place adjustment");
             require_aligned(dst_arr.data());
             nb::gil_scoped_release release;
             std::vector<double> packed;
@@ -1296,8 +1300,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "generate_vector_weights",
-        [](HostMesh src, HostMesh dst, Input<double, 1> src_alpha,
-           Input<double, 1> dst_alpha, const nb::dict &config) -> std::pair<HostMatrix, HostMatrix> {
+        [](HostMesh src, HostMesh dst, Input<double, 1> src_alpha, Input<double, 1> dst_alpha,
+           const nb::dict &config) -> std::pair<HostMatrix, HostMatrix> {
             ensure_kokkos();
 
             axis::solver::RegridConfig cfg = parse_regrid_config(config);
@@ -1355,8 +1359,7 @@ NB_MODULE(axis_py, m) {
                 run_batch(W_u, uv.data(), dst_u.get(), src_layout, dst_layout, false, 1.0);
                 run_batch(W_v, uv.data(), dst_v.get(), src_layout, dst_layout, false, 1.0);
             }
-            return std::make_pair(owned_array(std::move(dst_u), {n_dst, n_vars}, true),
-                                  owned_array(std::move(dst_v), {n_dst, n_vars}, true));
+            return std::make_pair(owned_array(std::move(dst_u), {n_dst, n_vars}, true), owned_array(std::move(dst_v), {n_dst, n_vars}, true));
         },
         "W_u"_a, "W_v"_a, "u"_a, "v"_a, "Perform coupled SpMV remapping for vector fields");
 
@@ -1381,7 +1384,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "interpolate_vertical",
-        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_field, nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> src_levels_1d,
+        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_field,
+           nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> src_levels_1d,
            nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> dst_levels_1d, double tension) -> nb::ndarray<nb::numpy, double> {
             ensure_kokkos();
 
@@ -1420,7 +1424,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "interpolate_vertical_varying",
-        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_field, nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_levels_2d,
+        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_field,
+           nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_levels_2d,
            nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> dst_levels_2d, double tension) -> nb::ndarray<nb::numpy, double> {
             ensure_kokkos();
 
@@ -1530,7 +1535,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "bilinear_weights",
-        [](nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> quad_u, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> quad_v, double pu, double pv) -> nb::object {
+        [](nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> quad_u, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> quad_v, double pu,
+           double pv) -> nb::object {
             if (quad_u.shape(0) != 4 || quad_v.shape(0) != 4) {
                 throw std::invalid_argument("quad_u and quad_v must have exactly 4 vertices");
             }
