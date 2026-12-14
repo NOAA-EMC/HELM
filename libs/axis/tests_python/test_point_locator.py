@@ -75,6 +75,20 @@ def test_empty_input_and_invalid_ids():
         locator.locate([1], [[0.5]], coordinate_system=axis.CoordinateSystem.Cartesian3D)
 
 
+def test_point_locator_accepts_unaligned_buffers():
+    cell_ids = np.ndarray((1,), dtype=np.int64, buffer=bytearray(9), offset=1)
+    cell_ids[:] = 42
+    point_ids = np.ndarray((2,), dtype=np.int64, buffer=bytearray(17), offset=1)
+    point_ids[:] = [7, 8]
+    coordinates = np.ndarray((2, 2), dtype=np.float64, buffer=bytearray(33), offset=1, order="F")
+    coordinates[:] = [[0.5, 0.5], [2.0, 2.0]]
+
+    locator = axis.PointLocator(point_mesh(), cell_ids)
+    result = locator.locate(point_ids, coordinates, coordinate_system=axis.CoordinateSystem.Cartesian3D)
+    np.testing.assert_array_equal(result.point_ids, [7, 8])
+    np.testing.assert_array_equal(result.cell_ids, [42, -1])
+
+
 def test_zero_tolerance_spherical_vertices():
     nodes = np.array([[10, 40], [12, 40], [12, 42], [10, 42]], dtype=float)
     mesh = axis.make_ugrid_mesh(

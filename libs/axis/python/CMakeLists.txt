@@ -97,6 +97,7 @@ nanobind_add_stub(
     MODULE axis_py
     OUTPUT axis_py.pyi
     PYTHON_PATH $<TARGET_FILE_DIR:axis_py>
+    PATTERN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/axis_py.stub-patterns
     DEPENDS axis_py
 )
 

@@ -1,0 +1,13 @@
+# Describe the shared input/output dtype without overlapping NumPy overloads.
+^axis_py\.__prefix__$:
+    \from typing import TypeVar
+    \import numpy
+    _RemapDType = TypeVar("_RemapDType", numpy.float32, numpy.float64)
+
+^axis_py\.(apply_weights|batch_apply)$:
+    \from numpy.typing import NDArray
+    def \1(matrix: Matrix, src: NDArray[_RemapDType]) -> NDArray[_RemapDType]: ...
+
+^axis_py\.nan_batch_apply$:
+    \from numpy.typing import NDArray
+    def nan_batch_apply(matrix: Matrix, src: NDArray[_RemapDType], na_thres: float) -> NDArray[_RemapDType]: ...

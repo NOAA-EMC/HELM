@@ -415,6 +415,7 @@ def test_regridder_save_and_reuse_weights(sample_grids, tmp_path):
 
     # 1. Instantiate, run, and save weights to a temporary file
     regridder_gen = axis.Regridder(ds_in, ds_out, method="bilinear")
+    assert regridder_gen._weights_matrix.is_csr
     da_out_gen = regridder_gen(da_in)
 
     weights_path = tmp_path / "weights.bin"
@@ -423,6 +424,7 @@ def test_regridder_save_and_reuse_weights(sample_grids, tmp_path):
 
     # 2. Instantiate a brand new regridder using the saved weights file (skips generation)
     regridder_loaded = axis.Regridder(ds_in, ds_out, weights_file=str(weights_path))
+    assert regridder_loaded._weights_matrix.is_csr
     da_out_loaded = regridder_loaded(da_in)
 
     # 3. Assert results are mathematically identical
@@ -439,6 +441,7 @@ def test_regridder_esmf_weights_roundtrip(sample_grids, tmp_path):
     )
 
     regridder_gen = axis.Regridder(ds_in, ds_out, method="bilinear")
+    assert regridder_gen._weights_matrix.is_csr
     da_out_gen = regridder_gen(da_in)
 
     esmf_path = tmp_path / "esmf_weights.nc"
@@ -447,6 +450,7 @@ def test_regridder_esmf_weights_roundtrip(sample_grids, tmp_path):
 
     # Re-load from ESMF weight file
     regridder_loaded = axis.Regridder.from_esmf(str(esmf_path), ds_in, ds_out)
+    assert regridder_loaded._weights_matrix.is_csr
     da_out_loaded = regridder_loaded(da_in)
 
     np.testing.assert_allclose(da_out_loaded.values, da_out_gen.values, rtol=1e-15, atol=1e-15)
@@ -491,3 +495,16 @@ def test_regridder_categorical():
     for var in ds_mapped.data_vars:
         val = ds_mapped[var].values[0, 0]
         assert val == 0.0 or val == 1.0
+
+
+def test_numpy_transform_preserves_float32_and_skipna(sample_grids):
+    source, target = sample_grids
+    regridder = axis.Regridder(source, target, method="bilinear", skipna=True)
+    values = np.full((source.sizes["lat"], source.sizes["lon"]), 3, dtype=np.float32)
+    values[2, 2] = np.nan
+    expected = regridder(xr.DataArray(values, dims=["lat", "lon"], coords=source.coords)).values
+    for array in (values, values.ravel(), values[None, ...]):
+        actual = regridder.transform(array)
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual.reshape(expected.shape), expected)
+    assert np.isfinite(expected).all()

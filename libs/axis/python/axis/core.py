@@ -7,6 +7,7 @@ apply, and a Dask worker plugin that installs weights once per worker instead
 of shipping them with every task.
 """
 
+import threading
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,14 @@ from . import axis_py
 
 # Worker-local cache for sparse weight matrices to optimize Dask performance
 _WORKER_CACHE: dict[Any, Any] = {}
+_CSR_LOCK = threading.Lock()
+
+
+def _ensure_csr(matrix: Any) -> None:
+    if not matrix.is_csr:
+        with _CSR_LOCK:
+            if not matrix.is_csr:
+                matrix.to_csr()
 
 
 def _validate_core_dimension_chunks(data, core_dims, operation: str, input_name: str = "input") -> None:
@@ -65,7 +74,9 @@ def _register_weight_plugin(client, plugin_name, weights_key, weights_bytes, tot
             from axis import axis_py
             from axis.core import _WORKER_CACHE
 
-            _WORKER_CACHE[self.name] = axis_py.Matrix.from_bytes(self.serialized_matrix)
+            matrix = axis_py.Matrix.from_bytes(self.serialized_matrix)
+            matrix.to_csr()
+            _WORKER_CACHE[self.name] = matrix
             if self.sum_key is not None:
                 _WORKER_CACHE[self.sum_key] = self.sums
 
@@ -133,20 +144,17 @@ def _apply_weights_core(
         new_shape = other_dims_shape + shape_target
         return np.full(new_shape, np.nan, dtype=data_block.dtype)
 
-    # AXIS batch_apply expects (n_src, n_vars).
-    # flat_data is (n_vars, n_src), so we transpose to (n_src, n_vars)!
-    flat_data_t = np.asfortranarray(flat_data.T)
+    if flat_data.dtype not in (np.float32, np.float64):
+        flat_data = flat_data.astype(np.float64, copy=False)
 
-    if not skipna:
-        # Standard fast path: Apply weights directly in C++
-        result_t = axis_py.batch_apply(weights_matrix, flat_data_t)
-        result = result_t.T
-    else:
-        # NaN-aware re-normalization path using C++ fused solver
-        if not weights_matrix.is_csr:
-            weights_matrix.to_csr()
+    # Transposing a C-contiguous block already gives the native LayoutLeft view.
+    flat_data_t = flat_data.T
+    if not flat_data_t.flags.f_contiguous or not flat_data_t.flags.aligned:
+        flat_data_t = np.require(flat_data_t, requirements=["F", "A"])
+    _ensure_csr(weights_matrix)
+    if skipna:
         result_t = axis_py.nan_batch_apply(weights_matrix, flat_data_t, na_thres)
-        result = result_t.T
+    else:
+        result_t = axis_py.batch_apply(weights_matrix, flat_data_t)
 
-    new_shape = other_dims_shape + shape_target
-    return result.reshape(new_shape).astype(data_block.dtype, copy=False)
+    return result_t.T.reshape(other_dims_shape + shape_target).astype(data_block.dtype, copy=False)

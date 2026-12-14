@@ -39,7 +39,7 @@ from distributed import Client, LocalCluster, wait
 
 def native_extension_id() -> str:
     """Provenance identifier for the loaded extension, without workstation paths."""
-    path = Path(axis.__file__).resolve()
+    path = Path(axis.axis_py.__file__).resolve()
     try:
         return path.relative_to(Path(__file__).resolve().parents[3]).as_posix()
     except ValueError:
@@ -133,13 +133,14 @@ def run_workload(
     workers: int,
     repeats: int,
     phase_offset: float,
+    threads_per_worker: int = 1,
 ) -> dict:
     """Run one fixed worker-count and workload-size combination."""
     field = make_field(source, time_steps, phase_offset)
     cluster_start = time.perf_counter()
     cluster = LocalCluster(
         n_workers=workers,
-        threads_per_worker=1,
+        threads_per_worker=threads_per_worker,
         processes=True,
         dashboard_address=None,
         memory_limit=0,
@@ -186,7 +187,7 @@ def run_workload(
             median_seconds = timing["median_seconds"]
             return {
                 "workers": workers,
-                "threads_per_worker": 1,
+                "threads_per_worker": threads_per_worker,
                 "time_steps": time_steps,
                 "source_cells_per_step": source_cells,
                 "target_cells_per_step": target_cells,
@@ -227,6 +228,7 @@ def add_scaling_metrics(rows: list[dict]) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", default="1,2,4,8", help="comma-separated local worker counts")
+    parser.add_argument("--threads-per-worker", type=int, default=1, help="Dask task threads in each worker process")
     parser.add_argument("--strong-time-steps", type=int, default=128, help="fixed steps for strong scaling")
     parser.add_argument("--weak-steps-per-worker", type=int, default=32, help="steps per worker for weak scaling")
     parser.add_argument("--source-nx", type=int, default=720)
@@ -242,6 +244,8 @@ def main() -> None:
     workers = sorted({int(value) for value in args.workers.split(",")})
     if not workers or workers[0] < 1 or args.repeats < 2 or args.weight_repeats < 2:
         raise SystemExit("workers must be positive, and timing/weight repeats must each be at least 2")
+    if args.threads_per_worker < 1:
+        raise SystemExit("threads per worker must be positive")
     if args.strong_time_steps < 1 or args.weak_steps_per_worker < 1:
         raise SystemExit("time-step counts must be positive")
     if args.source_nx < 8 or args.source_ny < 4:
@@ -259,6 +263,7 @@ def main() -> None:
                 worker_count,
                 args.repeats,
                 phase_offset=0.017,
+                threads_per_worker=args.threads_per_worker,
             )
             strong["mode"] = "strong"
             rows.append(strong)
@@ -270,6 +275,7 @@ def main() -> None:
                 worker_count,
                 args.repeats,
                 phase_offset=0.023,
+                threads_per_worker=args.threads_per_worker,
             )
             weak["mode"] = "weak"
             rows.append(weak)
@@ -294,7 +300,7 @@ def main() -> None:
         },
         "methodology": {
             "method": "bilinear",
-            "execution": "single-node Dask Distributed, process workers, one native thread each",
+            "execution": "single-node Dask Distributed with process workers",
             "source_shape": [args.source_ny, args.source_nx],
             "target_shape": [max(4, args.source_ny // 2), max(8, args.source_nx // 2)],
             "horizontal_core_chunks": "each complete source spatial dimension per task",

@@ -9,7 +9,7 @@
 namespace {
 /// @brief Host-space instantiation of the conservative vertical operator.
 using HostVerticalConservative = axis::solver::VerticalConservativeRegridder<Kokkos::HostSpace>;
-/// @brief Read-only 2-D column-major layer field accepted from Python.
+/// @brief Read-only 2-D row-major layer field accepted from Python.
 using VerticalArray = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 /// @brief Read-only 2-D integer participation mask accepted from Python.
 using VerticalMaskArray = nb::ndarray<const int, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
@@ -49,7 +49,8 @@ auto vertical_numpy(View view) {
 /// @brief Adapt an optional caller-provided workspace array, or None for scratch.
 inline HostVerticalConservative::Field vertical_workspace(nb::object work) {
     if (work.is_none()) return {};
-    auto a = nb::cast<nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>>(work);
+    auto a = nb::cast<nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>>(work, false);
+    axis::python_exec::require_aligned(a.data());
     return HostVerticalConservative::Field(a.data(), a.shape(0), a.shape(1));
 }
 /// @brief Register the conservative vertical operator class and factory on a module.
@@ -58,17 +59,29 @@ inline void bind_vertical_conservative(nb::module_ &m) {
         .def(
             "apply",
             [](const HostVerticalConservative &op, VerticalArray input, const std::string &method, const std::string &norm, nb::object workspace) {
+                axis::python_exec::require_aligned(input.data());
                 HostVerticalConservative::ConstField src(input.data(), input.shape(0), input.shape(1));
-                HostVerticalConservative::Field dst("vertical_python_output", op.columns(), op.destination_layers());
-                op.apply(src, dst, vertical_order(method), vertical_norm(norm), vertical_workspace(workspace));
+                const auto work = vertical_workspace(workspace);
+                auto dst = [&] {
+                    nb::gil_scoped_release release;
+                    HostVerticalConservative::Field output("vertical_python_output", op.columns(), op.destination_layers());
+                    op.apply(src, output, vertical_order(method), vertical_norm(norm), work);
+                    return output;
+                }();
                 return vertical_numpy(dst);
             },
             "source"_a, "method"_a = "first", "norm"_a = "dstarea", "workspace"_a = nb::none())
         .def(
             "covered_source_integral",
             [](const HostVerticalConservative &op, VerticalArray input, const std::string &method, nb::object workspace) {
+                axis::python_exec::require_aligned(input.data());
                 HostVerticalConservative::ConstField src(input.data(), input.shape(0), input.shape(1));
-                return vertical_numpy(op.covered_source_integral(src, vertical_order(method), vertical_workspace(workspace)));
+                const auto work = vertical_workspace(workspace);
+                auto integral = [&] {
+                    nb::gil_scoped_release release;
+                    return op.covered_source_integral(src, vertical_order(method), work);
+                }();
+                return vertical_numpy(integral);
             },
             "source"_a, "method"_a = "first", "workspace"_a = nb::none())
         .def_prop_ro(
@@ -82,6 +95,11 @@ inline void bind_vertical_conservative(nb::module_ &m) {
         "make_vertical_conservative_operator",
         [](VerticalArray source, VerticalArray destination, std::size_t columns, VerticalMaskArray source_mask, VerticalMaskArray destination_mask) {
             ensure_kokkos();
+            axis::python_exec::require_aligned(source.data());
+            axis::python_exec::require_aligned(destination.data());
+            axis::python_exec::require_aligned(source_mask.data());
+            axis::python_exec::require_aligned(destination_mask.data());
+            nb::gil_scoped_release release;
             HostVerticalConservative::ConstField src(source.data(), source.shape(0), source.shape(1)),
                 dst(destination.data(), destination.shape(0), destination.shape(1));
             HostVerticalConservative::Mask sm(source_mask.data(), source_mask.shape(0), source_mask.shape(1)),

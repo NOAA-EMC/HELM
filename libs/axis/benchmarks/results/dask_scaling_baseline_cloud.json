@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-12-14T12:11:08.422903+00:00",
+  "environment": {
+    "python": "3.12.14",
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "processor": "",
+    "logical_cpu_count": 3,
+    "dask": "2026.11.0",
+    "distributed": "2026.11.0",
+    "xarray": "2026.12.0",
+    "omp_num_threads": "1",
+    "omp_proc_bind": "false",
+    "native_extension": "axis_py.cpython-312-x86_64-linux-gnu.so"
+  },
+  "methodology": {
+    "method": "bilinear",
+    "execution": "single-node Dask Distributed with process workers",
+    "source_shape": [
+      360,
+      720
+    ],
+    "target_shape": [
+      180,
+      360
+    ],
+    "horizontal_core_chunks": "each complete source spatial dimension per task",
+    "time_chunk": 1,
+    "input": "persisted to workers before timed runs; transfer time reported separately",
+    "compute_timing": "Dask compute wall time, including task scheduling, native regridding, and output gather",
+    "warmups": "1 per workload size, excluded from timed samples",
+    "repeats_per_point": 3,
+    "weight_generation": {
+      "median_seconds": 0.1322407039999689,
+      "q25_seconds": 0.110774918000061,
+      "q75_seconds": 0.16497014799995213,
+      "samples_seconds": [
+        0.1322407039999689,
+        0.19769959199993536,
+        0.08930913200015311
+      ]
+    },
+    "strong_scaling": "fixed number of time steps while worker count increases",
+    "weak_scaling": "time steps increase in proportion to worker count"
+  },
+  "results": [
+    {
+      "workers": 1,
+      "threads_per_worker": 1,
+      "time_steps": 128,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 2.924322406000101,
+      "graph_build_and_weight_registration_seconds": 0.5105060969999613,
+      "cluster_start_seconds": 2.346566194999923,
+      "task_graph_keys": 512,
+      "compute": {
+        "median_seconds": 2.9288854569999785,
+        "q25_seconds": 2.8071752199999764,
+        "q75_seconds": 3.5438567735000106,
+        "samples_seconds": [
+          4.158828090000043,
+          2.6854649829999744,
+          2.9288854569999785
+        ]
+      },
+      "source_cells_per_second": 11327721.922585327,
+      "target_cells_per_second": 2831930.480646332,
+      "validation": "pass",
+      "mode": "strong",
+      "speedup_vs_one_worker": 1.0,
+      "parallel_efficiency": 1.0
+    },
+    {
+      "workers": 1,
+      "threads_per_worker": 1,
+      "time_steps": 32,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 0.44427702300004057,
+      "graph_build_and_weight_registration_seconds": 0.31996231600010105,
+      "cluster_start_seconds": 3.151392327999929,
+      "task_graph_keys": 128,
+      "compute": {
+        "median_seconds": 0.478548026999988,
+        "q25_seconds": 0.4668666540000004,
+        "q75_seconds": 0.6270882635000135,
+        "samples_seconds": [
+          0.7756285000000389,
+          0.45518528100001276,
+          0.478548026999988
+        ]
+      },
+      "source_cells_per_second": 17332429.624665882,
+      "target_cells_per_second": 4333107.406166471,
+      "validation": "pass",
+      "mode": "weak",
+      "throughput_scale_vs_one_worker": 1.0,
+      "weak_scaling_efficiency": 1.0
+    },
+    {
+      "workers": 2,
+      "threads_per_worker": 1,
+      "time_steps": 128,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 1.371456642000112,
+      "graph_build_and_weight_registration_seconds": 0.8516572670000642,
+      "cluster_start_seconds": 1.8629300069999317,
+      "task_graph_keys": 512,
+      "compute": {
+        "median_seconds": 1.814455900999974,
+        "q25_seconds": 1.7257329449998906,
+        "q75_seconds": 1.8401957470000525,
+        "samples_seconds": [
+          1.814455900999974,
+          1.6370099889998073,
+          1.8659355930001311
+        ]
+      },
+      "source_cells_per_second": 18285150.926906146,
+      "target_cells_per_second": 4571287.7317265365,
+      "validation": "pass",
+      "mode": "strong",
+      "speedup_vs_one_worker": 1.6141948974267304,
+      "parallel_efficiency": 0.8070974487133652
+    },
+    {
+      "workers": 2,
+      "threads_per_worker": 1,
+      "time_steps": 64,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 0.44505097199999,
+      "graph_build_and_weight_registration_seconds": 0.19801778999999442,
+      "cluster_start_seconds": 3.294283438999855,
+      "task_graph_keys": 256,
+      "compute": {
+        "median_seconds": 0.7742409000002226,
+        "q25_seconds": 0.7632507860001851,
+        "q75_seconds": 0.8228739520001227,
+        "samples_seconds": [
+          0.7522606720001477,
+          0.7742409000002226,
+          0.8715070040000228
+        ]
+      },
+      "source_cells_per_second": 21425889.539024908,
+      "target_cells_per_second": 5356472.384756227,
+      "validation": "pass",
+      "mode": "weak",
+      "throughput_scale_vs_one_worker": 1.236173462290226,
+      "weak_scaling_efficiency": 0.618086731145113
+    },
+    {
+      "workers": 4,
+      "threads_per_worker": 1,
+      "time_steps": 128,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 1.7851068649999888,
+      "graph_build_and_weight_registration_seconds": 1.199612130000105,
+      "cluster_start_seconds": 5.471584473000121,
+      "task_graph_keys": 512,
+      "compute": {
+        "median_seconds": 1.9466639380000288,
+        "q25_seconds": 1.7619617075000633,
+        "q75_seconds": 2.023201995500017,
+        "samples_seconds": [
+          2.099740053000005,
+          1.9466639380000288,
+          1.5772594770000978
+        ]
+      },
+      "source_cells_per_second": 17043311.561052565,
+      "target_cells_per_second": 4260827.890263141,
+      "validation": "pass",
+      "mode": "strong",
+      "speedup_vs_one_worker": 1.5045665560584989,
+      "parallel_efficiency": 0.3761416390146247
+    },
+    {
+      "workers": 4,
+      "threads_per_worker": 1,
+      "time_steps": 128,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 1.3115429090000816,
+      "graph_build_and_weight_registration_seconds": 0.7748233789998267,
+      "cluster_start_seconds": 5.792252537999957,
+      "task_graph_keys": 512,
+      "compute": {
+        "median_seconds": 1.5409168969999882,
+        "q25_seconds": 1.4101585015000637,
+        "q75_seconds": 1.55463188300007,
+        "samples_seconds": [
+          1.5683468690001519,
+          1.2794001060001392,
+          1.5409168969999882
+        ]
+      },
+      "source_cells_per_second": 21531076.766432688,
+      "target_cells_per_second": 5382769.191608172,
+      "validation": "pass",
+      "mode": "weak",
+      "throughput_scale_vs_one_worker": 1.2422422725889326,
+      "weak_scaling_efficiency": 0.31056056814723315
+    },
+    {
+      "workers": 8,
+      "threads_per_worker": 1,
+      "time_steps": 128,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 1.687925469999982,
+      "graph_build_and_weight_registration_seconds": 1.9172886839999137,
+      "cluster_start_seconds": 10.579750109000088,
+      "task_graph_keys": 512,
+      "compute": {
+        "median_seconds": 2.93998134200001,
+        "q25_seconds": 2.5133310369999435,
+        "q75_seconds": 3.2892612755000528,
+        "samples_seconds": [
+          2.93998134200001,
+          2.086680731999877,
+          3.6385412090000955
+        ]
+      },
+      "source_cells_per_second": 11284969.57651777,
+      "target_cells_per_second": 2821242.3941294425,
+      "validation": "pass",
+      "mode": "strong",
+      "speedup_vs_one_worker": 0.9962258655041385,
+      "parallel_efficiency": 0.12452823318801731
+    },
+    {
+      "workers": 8,
+      "threads_per_worker": 1,
+      "time_steps": 256,
+      "source_cells_per_step": 259200,
+      "target_cells_per_step": 64800,
+      "input_persist_seconds": 5.074789910999925,
+      "graph_build_and_weight_registration_seconds": 1.4333573910000723,
+      "cluster_start_seconds": 14.413686299000119,
+      "task_graph_keys": 1024,
+      "compute": {
+        "median_seconds": 7.9082414720001,
+        "q25_seconds": 6.496918745500125,
+        "q75_seconds": 8.052398919500092,
+        "samples_seconds": [
+          7.9082414720001,
+          8.196556367000085,
+          5.08559601900015
+        ]
+      },
+      "source_cells_per_second": 8390639.086443814,
+      "target_cells_per_second": 2097659.7716109534,
+      "validation": "pass",
+      "mode": "weak",
+      "throughput_scale_vs_one_worker": 0.48410057148035646,
+      "weak_scaling_efficiency": 0.06051257143504456
+    }
+  ]
+}

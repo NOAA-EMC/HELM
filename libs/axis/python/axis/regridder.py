@@ -92,6 +92,7 @@ class Regridder:
             with open(weights_file, "rb") as f:
                 self._serialized_weights = f.read()
             self._weights_matrix = axis_py.Matrix.from_bytes(self._serialized_weights)
+            self._weights_matrix.to_csr()
 
             if ds_in is not None and ds_out is not None:
                 self._src_geom = ds_in if isinstance(ds_in, Geometry) else None
@@ -221,6 +222,7 @@ class Regridder:
             config["dst_mask"] = np.asarray(dst_mask, dtype=np.int32)
 
         self._weights_matrix = axis_py.generate_weights(src_mesh, dst_mesh, config)
+        self._weights_matrix.to_csr()
         # to_bytes() serializes only first-order weights; skip it for matrices
         # carrying field-dependent linear reconstruction so no path can silently
         # reload a degraded 1st-order operator. Serialization-dependent APIs
@@ -321,9 +323,6 @@ class Regridder:
                 "Dask Distributed weight serialization does not support field-dependent linear reconstruction "
                 "(Conservative2ndOrder); workers would silently apply 1st-order weights. Use a local scheduler instead."
             )
-        if self.skipna and not weights_matrix.is_csr:
-            weights_matrix.to_csr()
-            self._serialized_weights = weights_matrix.to_bytes()
         if self._serialized_weights is None:
             self._serialized_weights = weights_matrix.to_bytes()
 
@@ -380,6 +379,7 @@ class Regridder:
         regridder._registered_clients = weakref.WeakKeyDictionary()
 
         regridder._weights_matrix = axis_py.read_esmf(filename)
+        regridder._weights_matrix.to_csr()
         regridder._serialized_weights = None
 
         # Extract coordinate information and dimensions
@@ -426,44 +426,22 @@ class Regridder:
             if keep_attrs:
                 res.attrs = {**obj.attrs, **res.attrs}
             return res
-        else:
-            arr = np.asarray(obj)
-            original_shape = arr.shape
+        arr = np.asarray(obj)
+        n_spatial = self._weights_matrix.n_src
+        dims_source = ("ncol",) if arr.ndim == 1 and arr.size == n_spatial else self._dims_source
+        spatial_shape = arr.shape[-len(dims_source) :]
+        if arr.ndim < len(dims_source) or int(np.prod(spatial_shape)) != n_spatial:
+            raise ValueError(f"Trailing dimensions {spatial_shape} must match source spatial size {n_spatial}")
 
-            target_spatial_shape = self._shape_target
-
-            n_spatial = self._weights_matrix.n_src
-
-            # Case A: 1D flat spatial array
-            if arr.ndim == 1 and len(arr) == n_spatial:
-                res = np.array(axis_py.apply_weights(self._weights_matrix, arr))
-                if len(target_spatial_shape) > 1:
-                    return res.reshape(target_spatial_shape)
-                return res
-
-            # Case B: Standard 2D spatial grid matching source shape
-            if arr.ndim == len(self._shape_source) and arr.shape == self._shape_source:
-                res = np.array(axis_py.apply_weights(self._weights_matrix, arr.ravel()))
-                return res.reshape(target_spatial_shape)
-
-            # Case C: Multidimensional array (other_dims..., spatial_dims...)
-            n_spatial_dims = len(self._shape_source)
-            spatial_shape = original_shape[-n_spatial_dims:]
-            other_dims_shape = original_shape[:-n_spatial_dims]
-
-            assert int(np.prod(spatial_shape)) == n_spatial, (
-                f"Trailing dimensions {spatial_shape} must match source spatial size {n_spatial}"
-            )
-
-            n_other = int(np.prod(other_dims_shape)) if other_dims_shape else 1
-            flat_data = arr.reshape(n_other, n_spatial)
-            flat_data_t = np.asfortranarray(flat_data.T)
-
-            result_t = axis_py.batch_apply(self._weights_matrix, flat_data_t)
-            result = result_t.T
-
-            new_shape = other_dims_shape + target_spatial_shape
-            return result.reshape(new_shape).astype(arr.dtype, copy=False)
+        return _apply_weights_core(
+            arr,
+            self._weights_matrix,
+            dims_source,
+            self._shape_target,
+            skipna=self.skipna,
+            total_weights=self._total_weights,
+            na_thres=self.na_thres,
+        )
 
     def __call__(
         self,

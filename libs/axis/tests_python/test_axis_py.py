@@ -314,3 +314,53 @@ class TestMatrixPropertiesAndCoreUtilities:
         assert dst[0] == 20.0
         assert dst[1] == 20.0
         assert dst[3] == 20.0
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_apply_strided_and_contiguous_layouts(bilinear_matrix, dtype):
+    n_src = bilinear_matrix.n_src
+    data = np.arange(n_src * 16, dtype=dtype).reshape(n_src * 2, 8)
+    source = data[::2, ::2]
+    assert bilinear_matrix.is_csr
+
+    for view in (source, source[::-1, ::-1], np.broadcast_to(source[:, :1], source.shape)):
+        expected = axis_py.batch_apply(bilinear_matrix, view.copy())
+        actual = axis_py.batch_apply(bilinear_matrix, view)
+        assert actual.dtype == dtype
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(
+            axis_py.nan_batch_apply(bilinear_matrix, view, 1.0),
+            axis_py.nan_batch_apply(bilinear_matrix, view.copy(), 1.0),
+            rtol=0,
+            atol=1e-15,
+        )
+
+    column = source[::-1, 0]
+    actual = axis_py.apply_weights(bilinear_matrix, column)
+    assert actual.dtype == dtype
+    np.testing.assert_allclose(actual, axis_py.apply_weights(bilinear_matrix, column.copy()), rtol=0, atol=1e-15)
+
+    fortran = axis_py.batch_apply(bilinear_matrix, np.asfortranarray(source))
+    assert fortran.T.flags.c_contiguous
+    if dtype == np.float64:
+        assert axis_py.batch_apply(bilinear_matrix, source.copy()).flags.c_contiguous
+
+
+def test_adjust_by_fraction_strided_buffers():
+    dst = np.full(8, 10.0)
+    fractions = np.full(8, 0.5)[::2]
+    with pytest.raises(ValueError, match="contiguous"):
+        axis_py.adjust_by_fraction(dst[::2], fractions)
+    axis_py.adjust_by_fraction(dst[:4], fractions[::-1])
+    np.testing.assert_array_equal(dst, [20, 20, 20, 20, 10, 10, 10, 10])
+
+
+def test_check_conservation_strides_and_extents(bilinear_matrix):
+    source = np.arange(bilinear_matrix.n_src * 2, dtype=np.float64)[::-2]
+    destination = np.arange(bilinear_matrix.n_dst * 2, dtype=np.float64)[::2]
+    norm = axis_py.NormType.FracArea
+    assert axis_py.check_conservation(bilinear_matrix, source, destination, norm) == axis_py.check_conservation(
+        bilinear_matrix, source.copy(), destination.copy(), norm
+    )
+    with pytest.raises(ValueError, match="dimensions"):
+        axis_py.check_conservation(bilinear_matrix, source[:-1], destination)
