@@ -149,6 +149,14 @@ struct Arbitrary<amio::detail::Config> {
             // Auto-grow ceiling: [buffer_count, 4096] (validate() requires
             // max >= count so the pool can always hold its provisioned slots).
             cfg.staging_pool.max_buffer_count = *gen::inRange<std::size_t>(cfg.staging_pool.buffer_count, 4097);
+            // Idle bound: absent ("keep all", which serialize() does not
+            // write), 0 (free on release), a small bound, or one above
+            // INT_MAX -- it is a byte count, not an `int` -- up to the largest
+            // size a manifest carries (2^53 - 1).
+            cfg.staging_pool.max_idle_bytes =
+                *gen::oneOf(gen::just(std::size_t{amio::detail::StagingPoolConfig::kKeepAllIdleBytes}), gen::just(std::size_t{0}),
+                            gen::inRange<std::size_t>(1, 1048577),
+                            gen::inRange<std::size_t>(static_cast<std::size_t>(2147483648ULL), static_cast<std::size_t>(9007199254740992ULL)));
 
             // Worker pool: threads [0, 256]
             cfg.worker_pool.threads = *gen::inRange<std::size_t>(0, 257);
@@ -168,8 +176,8 @@ struct Arbitrary<amio::detail::Config> {
                 cfg.worker_pool.numa_domain = *gen::inRange(0, 8);
             }
 
-            // Prefetch: depth [1, 1024], read_timeout_s [1, 3600]
-            cfg.prefetch.depth = *gen::inRange<std::size_t>(1, 1025);
+            // Prefetch: depth [0, 1024], read_timeout_s [1, 3600]
+            cfg.prefetch.depth = *gen::inRange<std::size_t>(0, 1025);
             cfg.prefetch.read_timeout_s = *gen::inRange<std::size_t>(1, 3601);
 
             // Staging timeout [1, 60000] ms
@@ -324,7 +332,7 @@ inline rc::Gen<amio::detail::Config> genInvalidManifest() {
             }
             case 3: {
                 // prefetch depth out of range
-                static const std::vector<std::size_t> bad_depths = {0, 1025, 5000};
+                static const std::vector<std::size_t> bad_depths = {1025, 5000, 100000};
                 cfg.prefetch.depth = *rc::gen::elementOf(bad_depths);
                 break;
             }

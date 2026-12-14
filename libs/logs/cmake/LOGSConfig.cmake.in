@@ -5,7 +5,8 @@
 #
 # Provides the imported target for downstream consumers:
 #
-#   HELM::LOGS  — SHARED library; thread-safe MPI-rank-aware logging.
+#   HELM::LOGS  — thread-safe MPI-rank-aware logging; a SHARED library
+#                 unless it was built with LOGS_LIBRARY_TYPE=STATIC.
 #
 # Consumers should write:
 #

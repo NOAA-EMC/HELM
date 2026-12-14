@@ -84,7 +84,7 @@ ctest --test-dir build --output-on-failure -R prop
 
 | Target | Description |
 |---|---|
-| `logs` | Main library (static or shared) |
+| `logs` | Main library: shared by default, a static archive with `-DLOGS_LIBRARY_TYPE=STATIC` |
 | `HELM::LOGS` | Namespace alias for downstream consumption |
 
 ## Consuming LOGS in Downstream Projects

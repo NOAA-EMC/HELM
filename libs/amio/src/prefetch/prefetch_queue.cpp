@@ -28,8 +28,8 @@ PrefetchQueue::PrefetchQueue(std::size_t depth, std::int64_t read_timeout_s, Sta
       pool_(pool),
       workers_(workers),
       driver_(driver) {
-    // Clamp depth to valid range.
-    if (depth_ < kMinDepth) depth_ = kMinDepth;
+    // Clamp depth to valid range.  kMinDepth is 0 (no look-ahead), so only
+    // the upper bound can be exceeded.
     if (depth_ > kMaxDepth) depth_ = kMaxDepth;
 
     // Clamp read timeout to valid range.
@@ -93,7 +93,9 @@ amio_status_t PrefetchQueue::get_buffer(std::int64_t timestep, const amio_bbox_t
     // Open the look-ahead window starting at the timestep the host actually
     // requested (not at 0), so records before the first read are never
     // staged.  resolve_variable no longer pre-schedules; this is the normal
-    // entry point for the prefetch pipeline.
+    // entry point for the prefetch pipeline.  With depth 0 the window is
+    // empty (count == 0) and the requested timestep is scheduled by the
+    // "not pending" branch below, like any record outside the window.
     if (!kicked_off_) {
         kicked_off_ = true;
         std::int64_t count = static_cast<std::int64_t>(std::min(static_cast<std::int64_t>(depth_), total_timesteps_ - timestep));
@@ -206,6 +208,9 @@ amio_status_t PrefetchQueue::get_buffer(std::int64_t timestep, const amio_bbox_t
 }
 
 void PrefetchQueue::schedule_next(std::int64_t current_timestep) {
+    if (depth_ == 0) {
+        return;  // No look-ahead: records are fetched only when asked for.
+    }
     std::int64_t next_t = current_timestep + static_cast<std::int64_t>(depth_);
     if (next_t >= total_timesteps_) {
         return;  // Out of bounds, no fetch needed.

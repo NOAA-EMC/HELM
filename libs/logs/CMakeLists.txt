@@ -39,6 +39,17 @@ endif()
 # ─── Options ─────────────────────────────────────────────────────────────────
 option(LOGS_BUILD_TESTING "Build the LOGS test suite (GTest + RapidCheck)" OFF)
 
+# LOGS is a shared library by default, so that every HELM library and every
+# consumer in one process shares one logger. A host that links everything
+# statically into one executable (a model built as static libraries) sets
+# LOGS_LIBRARY_TYPE=STATIC; the one executable then holds the one logger.
+set(LOGS_LIBRARY_TYPE "SHARED" CACHE STRING "Library type of LOGS: SHARED or STATIC")
+set_property(CACHE LOGS_LIBRARY_TYPE PROPERTY STRINGS SHARED STATIC)
+if(NOT LOGS_LIBRARY_TYPE MATCHES "^(SHARED|STATIC)$")
+    message(FATAL_ERROR
+        "LOGS_LIBRARY_TYPE is '${LOGS_LIBRARY_TYPE}'; it must be SHARED or STATIC.")
+endif()
+
 # ─── Required Dependencies ───────────────────────────────────────────────────
 find_package(MPI REQUIRED COMPONENTS CXX)
 if(NOT MPI_CXX_FOUND)
@@ -48,7 +59,7 @@ if(NOT MPI_CXX_FOUND)
 endif()
 
 # ─── Library Target ──────────────────────────────────────────────────────────
-add_library(logs SHARED
+add_library(logs ${LOGS_LIBRARY_TYPE}
     src/severity.cpp
     src/log_record.cpp
     src/logger.cpp
@@ -79,8 +90,9 @@ set_target_properties(logs PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}
     POSITION_INDEPENDENT_CODE ON
-    # LOGS is a shared HELM library. Preserve its C++ API exports even when
-    # the consuming workspace globally enables hidden symbol visibility.
+    # LOGS is a shared HELM library by default. Preserve its C++ API exports
+    # even when the consuming workspace globally enables hidden symbol
+    # visibility. (The preset has no effect on a static archive's linkage.)
     CXX_VISIBILITY_PRESET default
     VISIBILITY_INLINES_HIDDEN OFF
     CXX_EXTENSIONS OFF

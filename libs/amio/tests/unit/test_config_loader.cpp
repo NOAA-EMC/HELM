@@ -276,7 +276,7 @@ codec:
 }
 
 // ===================================================================
-// Test: prefetch.depth out of range [1, 1024].
+// Test: prefetch.depth out of range [0, 1024].
 // ===================================================================
 
 static void test_prefetch_depth_too_low() {
@@ -287,7 +287,7 @@ staging_pool:
 worker_pool:
   threads: 1
 prefetch:
-  depth: 0
+  depth: -1
   read_timeout_s: 60
 staging_timeout_ms: 5000
 backend: netcdf4
@@ -305,6 +305,115 @@ codec:
     assert(err.field_path == "prefetch.depth");
 
     std::cout << "  PASS: test_prefetch_depth_too_low\n";
+}
+
+// A manifest body with the given staging_pool and prefetch lines; everything else valid.
+static std::string manifest_with(const std::string &staging_extra, const std::string &depth) {
+    return "staging_pool:\n  buffer_count: 2\n  buffer_capacity_bytes: 1024\n" + staging_extra +
+           "worker_pool:\n  threads: 1\nprefetch:\n  depth: " + depth +
+           "\n  read_timeout_s: 60\nstaging_timeout_ms: 5000\nbackend: netcdf4\ncodec:\n  active_codec: blosc\n  lossless_allow_list:\n    - blosc\n";
+}
+
+// prefetch.depth 0 is valid: it turns look-ahead off.
+static void test_prefetch_depth_zero_is_accepted() {
+    Config config;
+    ValidationError err;
+    amio_err_t rc = ConfigLoader::parse_string(manifest_with("", "0"), "yaml", config, err);
+    assert(rc == AMIO_OK);
+    assert(config.prefetch.depth == 0);
+
+    // It survives a serialize / parse round trip (R11.5).
+    Config reparsed;
+    rc = ConfigLoader::parse_string(ConfigLoader::serialize(config), "yaml", reparsed, err);
+    assert(rc == AMIO_OK);
+    assert(reparsed.prefetch.depth == 0);
+    assert(config == reparsed);
+
+    // And validate() accepts it on the struct itself.
+    assert(ConfigLoader::validate(config, err) == AMIO_OK);
+
+    std::cout << "  PASS: test_prefetch_depth_zero_is_accepted\n";
+}
+
+// staging_pool.max_idle_bytes: absent keeps every released buffer's storage;
+// any value >= 0 is a bound; a negative value is rejected.
+static void test_staging_max_idle_bytes() {
+    ValidationError err;
+
+    Config absent;
+    assert(ConfigLoader::parse_string(manifest_with("", "1"), "yaml", absent, err) == AMIO_OK);
+    assert(absent.staging_pool.max_idle_bytes == StagingPoolConfig::kKeepAllIdleBytes);
+    // The default is not written out, so a manifest that never named the key round-trips without it.
+    assert(ConfigLoader::serialize(absent).find("max_idle_bytes") == std::string::npos);
+
+    Config zero;
+    assert(ConfigLoader::parse_string(manifest_with("  max_idle_bytes: 0\n", "1"), "yaml", zero, err) == AMIO_OK);
+    assert(zero.staging_pool.max_idle_bytes == 0);
+    assert(!(zero == absent));
+    Config zero_again;
+    assert(ConfigLoader::parse_string(ConfigLoader::serialize(zero), "yaml", zero_again, err) == AMIO_OK);
+    assert(zero_again.staging_pool.max_idle_bytes == 0);
+    assert(zero == zero_again);
+
+    Config some;
+    assert(ConfigLoader::parse_string(manifest_with("  max_idle_bytes: 33554432\n", "1"), "yaml", some, err) == AMIO_OK);
+    assert(some.staging_pool.max_idle_bytes == 33554432);
+    Config some_again;
+    assert(ConfigLoader::parse_string(ConfigLoader::serialize(some), "yaml", some_again, err) == AMIO_OK);
+    assert(some == some_again);
+
+    Config negative;
+    amio_err_t rc = ConfigLoader::parse_string(manifest_with("  max_idle_bytes: -1\n", "1"), "yaml", negative, err);
+    assert(rc == AMIO_ERR_MANIFEST_INVALID);
+    assert(err.field_path == "staging_pool.max_idle_bytes");
+    assert(err.message.find(">= 0") != std::string::npos);
+
+    std::cout << "  PASS: test_staging_max_idle_bytes\n";
+}
+
+// staging_pool.max_idle_bytes is a byte count, so it is not limited to what a
+// 32-bit integer holds: whole numbers up to 2^53 - 1 parse and round-trip.
+static void test_staging_max_idle_bytes_above_two_gib() {
+    ValidationError err;
+    const auto three_gib = static_cast<std::size_t>(3221225472ULL);
+    const auto largest = static_cast<std::size_t>(9007199254740991ULL);
+
+    Config big;
+    assert(ConfigLoader::parse_string(manifest_with("  max_idle_bytes: 3221225472\n", "1"), "yaml", big, err) == AMIO_OK);
+    assert(big.staging_pool.max_idle_bytes == three_gib);
+    assert(ConfigLoader::validate(big, err) == AMIO_OK);
+    Config big_again;
+    assert(ConfigLoader::parse_string(ConfigLoader::serialize(big), "yaml", big_again, err) == AMIO_OK);
+    assert(big_again.staging_pool.max_idle_bytes == three_gib);
+    assert(big == big_again);
+
+    Config at_limit;
+    assert(ConfigLoader::parse_string(manifest_with("  max_idle_bytes: 9007199254740991\n", "1"), "yaml", at_limit, err) == AMIO_OK);
+    assert(at_limit.staging_pool.max_idle_bytes == largest);
+    Config at_limit_again;
+    assert(ConfigLoader::parse_string(ConfigLoader::serialize(at_limit), "yaml", at_limit_again, err) == AMIO_OK);
+    assert(at_limit == at_limit_again);
+
+    // Not a whole number, and past what the parser represents exactly.
+    for (const char *bad : {"  max_idle_bytes: 1.5\n", "  max_idle_bytes: 9007199254740993\n", "  max_idle_bytes: many\n"}) {
+        Config refused;
+        err = ValidationError{};
+        assert(ConfigLoader::parse_string(manifest_with(bad, "1"), "yaml", refused, err) == AMIO_ERR_MANIFEST_INVALID);
+        assert(err.field_path == "staging_pool.max_idle_bytes");
+    }
+
+    // validate() holds a struct built in memory to the same range, so what it accepts can be written and read back.
+    Config in_memory = big;
+    in_memory.staging_pool.max_idle_bytes = largest;
+    assert(ConfigLoader::validate(in_memory, err) == AMIO_OK);
+    in_memory.staging_pool.max_idle_bytes = largest + 1;
+    err = ValidationError{};
+    assert(ConfigLoader::validate(in_memory, err) == AMIO_ERR_MANIFEST_INVALID);
+    assert(err.field_path == "staging_pool.max_idle_bytes");
+    in_memory.staging_pool.max_idle_bytes = StagingPoolConfig::kKeepAllIdleBytes;
+    assert(ConfigLoader::validate(in_memory, err) == AMIO_OK);
+
+    std::cout << "  PASS: test_staging_max_idle_bytes_above_two_gib\n";
 }
 
 static void test_prefetch_depth_too_high() {
@@ -661,7 +770,7 @@ staging_pool:
 worker_pool:
   threads: 1
 prefetch:
-  depth: 1
+  depth: 0
   read_timeout_s: 1
 staging_timeout_ms: 1
 backend: netcdf4
@@ -1009,6 +1118,9 @@ int main() {
     test_threads_too_high();
     test_prefetch_depth_too_low();
     test_prefetch_depth_too_high();
+    test_prefetch_depth_zero_is_accepted();
+    test_staging_max_idle_bytes();
+    test_staging_max_idle_bytes_above_two_gib();
     test_read_timeout_too_low();
     test_read_timeout_too_high();
     test_staging_timeout_too_low();

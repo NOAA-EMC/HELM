@@ -35,7 +35,15 @@
 // undefined reference is not a link error, it simply resolves to null, and the
 // null-check in instance() skips the call.  When the drivers ARE linked the
 // weak reference resolves to the real symbol and still forces extraction.
-#if defined(__GNUC__) || defined(__clang__) || defined(__INTEL_COMPILER)
+//
+// A static libamio (AMIO_LIBRARY_TYPE=STATIC) defines
+// AMIO_DRIVERS_IN_STATIC_LIBRARY for this translation unit.  There the
+// references are STRONG: a weak undefined reference does not make the linker
+// extract an archive member, and with no `--whole-archive` on the consumer's
+// link line the drivers would otherwise never register.
+#if defined(AMIO_DRIVERS_IN_STATIC_LIBRARY)
+#define AMIO_FORCE_LINK_WEAK
+#elif defined(__GNUC__) || defined(__clang__) || defined(__INTEL_COMPILER)
 #define AMIO_FORCE_LINK_WEAK __attribute__((weak))
 #else
 #define AMIO_FORCE_LINK_WEAK
@@ -61,6 +69,13 @@ BackendFactory &BackendFactory::instance() {
     // on the declarations).
     static bool forced = false;
     if (!forced) {
+#if defined(AMIO_DRIVERS_IN_STATIC_LIBRARY)
+        // Strong references: the three drivers are always linked with a static
+        // libamio, and the address of a non-weak function is never null.
+        amio_register_netcdf_driver();
+        amio_register_zarr_driver();
+        amio_register_grib2_driver();
+#else
         if (amio_register_netcdf_driver != nullptr) {
             amio_register_netcdf_driver();
         }
@@ -70,6 +85,7 @@ BackendFactory &BackendFactory::instance() {
         if (amio_register_grib2_driver != nullptr) {
             amio_register_grib2_driver();
         }
+#endif
         forced = true;
     }
 

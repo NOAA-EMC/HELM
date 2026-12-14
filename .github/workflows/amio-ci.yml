@@ -131,6 +131,100 @@ jobs:
             ctest -L examples --output-on-failure --timeout 120
           '
 
+      # ── Stage 3b: Static library kind ────────────────────────────────────
+      # A host model that links its components into one executable takes
+      # libamio.a and liblogs.a. AMIO_LIBRARY_TYPE=STATIC also makes the LOGS
+      # that AMIO builds from this checkout static, so the build tree must
+      # hold no shared amio or logs library. unit.static_driver_registration
+      # exists only in this build: of AMIO it links libamio.a alone and
+      # requires all three backend drivers.
+      - name: "Stage 3b: Static libamio and liblogs"
+        run: |
+          docker compose exec -T helm-dev bash -lc '
+            set -e
+            cmake -S libs/amio -B /tmp/build-static -GNinja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DAMIO_LIBRARY_TYPE=STATIC \
+              -DAMIO_BUILD_TESTING=ON \
+              -DAMIO_FORCE_NCZARR=ON \
+              -DCMAKE_PREFIX_PATH=/opt/helm
+            cmake --build /tmp/build-static --parallel $(nproc)
+            if find /tmp/build-static -name "libamio*.so*" -o -name "liblogs*.so*" | grep .; then
+              echo "a static build produced a shared amio or logs library" >&2
+              exit 1
+            fi
+            cd /tmp/build-static && ctest -L "header_isolation|unit" --output-on-failure --timeout 120
+          '
+
+      # ── Stage 3c: Downstream consumer of the static install ──────────────
+      # The static build is installed and consumed the way a host model
+      # consumes it: a separate project calls find_package(AMIO), links
+      # AMIO::amio_core alone, and runs. Every target the static archives name
+      # as a link requirement must be one the package config finds. LOGS for
+      # this consumer is a static one in its own prefix (Stage 0 installs the
+      # shared kind), so the executable must load no shared amio or logs
+      # library.
+      - name: "Stage 3c: Downstream consumer of the static install"
+        run: |
+          docker compose exec -T helm-dev bash -lc '
+            set -e
+            cmake -S libs/logs -B /tmp/dep-logs-static -GNinja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DLOGS_LIBRARY_TYPE=STATIC \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DCMAKE_INSTALL_PREFIX=/opt/helm-static >/dev/null
+            cmake --build /tmp/dep-logs-static --parallel $(nproc) >/dev/null
+            cmake --install /tmp/dep-logs-static >/dev/null
+            cmake --install /tmp/build-static --prefix /opt/amio-static >/dev/null
+            find /opt/amio-static -name "libamio.a" | grep .
+            if find /opt/amio-static /opt/helm-static -name "libamio*.so*" -o -name "liblogs*.so*" | grep .; then
+              echo "a static install holds a shared amio or logs library" >&2
+              exit 1
+            fi
+            rm -rf /tmp/amio_static_consumer && mkdir -p /tmp/amio_static_consumer
+            cat > /tmp/amio_static_consumer/CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.21)
+          project(amio_static_consumer LANGUAGES C CXX)
+          find_package(AMIO REQUIRED)
+          add_executable(consumer main.c)
+          set_target_properties(consumer PROPERTIES LINKER_LANGUAGE CXX)
+          target_link_libraries(consumer PRIVATE AMIO::amio_core)
+          EOF
+          printf "#include <amio/amio.h>\nint main(void) { amio_core_handle core; return amio_init_from_string(0, 0, &core) == AMIO_ERR_INVALID_INPUT ? 0 : 1; }\n" > /tmp/amio_static_consumer/main.c
+            cd /tmp/amio_static_consumer
+            cmake -B build -GNinja -DCMAKE_PREFIX_PATH="/opt/amio-static;/opt/helm-static;/opt/helm"
+            cmake --build build --target consumer
+            ./build/consumer
+            if ldd build/consumer | grep -E "libamio|liblogs"; then
+              echo "the consumer of a static install loads a shared amio or logs library" >&2
+              exit 1
+            fi
+          '
+
+      # ── Stage 3d: A static AMIO refuses a fetched TensorStore ────────────
+      # A TensorStore fetched into the build tree is not installed with AMIO,
+      # so a static AMIO built on it could not be exported or consumed. The
+      # configure must stop with a message naming the alternatives, before
+      # anything is fetched.
+      - name: "Stage 3d: Static AMIO refuses a fetched TensorStore"
+        run: |
+          docker compose exec -T helm-dev bash -lc '
+            set -e
+            rm -rf /tmp/build-static-fetch
+            if cmake -S libs/amio -B /tmp/build-static-fetch -GNinja \
+                 -DAMIO_LIBRARY_TYPE=STATIC \
+                 -DAMIO_FETCH_TENSORSTORE=ON \
+                 -DCMAKE_PREFIX_PATH=/opt/helm >/tmp/static-fetch.log 2>&1; then
+              echo "a static AMIO configured with a fetched TensorStore" >&2
+              exit 1
+            fi
+            grep -q "AMIO_FORCE_NCZARR" /tmp/static-fetch.log
+            if [ -d /tmp/build-static-fetch/_deps/tensorstore-src ]; then
+              echo "TensorStore was fetched before the configure stopped" >&2
+              exit 1
+            fi
+          '
+
       # ── Stage 4: Property-based tests ─────────────────────────────────────
       # Each pbt test self-configures RC_PARAMS=max_success=100 via its ctest
       # ENVIRONMENT property, so no shell RC_PARAMS override is needed here.

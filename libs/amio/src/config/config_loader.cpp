@@ -13,6 +13,7 @@
 #include <conf/config.hpp>
 #include <conf/error.hpp>
 #include <conf/value.hpp>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <sstream>
@@ -70,6 +71,46 @@ bool validate_evolution_keys(const conf::Config &manifest, ValidationError &erro
     return true;
 }
 
+// The largest size a manifest can carry.  The configuration parser has no
+// 64-bit integer getter, so sizes that may exceed an `int` are read as a
+// double, which represents every integer up to 2^53 - 1 exactly.
+constexpr std::uint64_t kLargestExactSize = 9007199254740991ULL;
+
+// Convert a size read as a double: a whole, finite, non-negative number no
+// larger than kLargestExactSize.
+bool exact_size(double value, std::size_t &out) {
+    if (!std::isfinite(value) || value < 0.0 || std::floor(value) != value || value > static_cast<double>(kLargestExactSize)) {
+        return false;
+    }
+    out = static_cast<std::size_t>(value);
+    return true;
+}
+
+// Read `key`, which the caller has found present, as a number of bytes that
+// may be 0 and may exceed what an `int` holds.  `name` is the key's last
+// component, for the message.
+bool nonnegative_size(const conf::Config &manifest, std::string_view key, std::string_view name, std::size_t &out, ValidationError &error) {
+    double value = 0.0;
+    try {
+        value = manifest.get_double(key);
+    } catch (const conf::Conf_Error &exception) {
+        error.field_path = std::string(key);
+        error.message = exception.what();
+        return false;
+    }
+    if (exact_size(value, out)) return true;
+    std::ostringstream got;
+    got << value;
+    error.field_path = std::string(key);
+    if (value < 0.0) {
+        error.message = std::string(name) + " must be >= 0, got " + got.str();
+    } else {
+        error.message =
+            std::string(name) + " must be a whole number of bytes no larger than " + std::to_string(kLargestExactSize) + ", got " + got.str();
+    }
+    return false;
+}
+
 bool required_positive_size(const conf::Config &manifest, std::string_view key, std::size_t &out, ValidationError &error) {
     if (!manifest.has(key)) {
         error.field_path = std::string(key);
@@ -84,13 +125,13 @@ bool required_positive_size(const conf::Config &manifest, std::string_view key, 
         error.message = exception.what();
         return false;
     }
-    constexpr double kLargestExactInteger = 9007199254740991.0;
-    if (!std::isfinite(value) || value <= 0.0 || std::floor(value) != value || value > kLargestExactInteger) {
+    std::size_t parsed = 0;
+    if (!exact_size(value, parsed) || parsed == 0) {
         error.field_path = std::string(key);
         error.message = "value must be a positive integer exactly representable by the configuration parser";
         return false;
     }
-    out = static_cast<std::size_t>(value);
+    out = parsed;
     return true;
 }
 
@@ -307,6 +348,17 @@ amio_err_t ConfigLoader::validate(const Config &config, ValidationError &error_o
         return AMIO_ERR_MANIFEST_INVALID;
     }
 
+    // staging_pool.max_idle_bytes: "keep all" (never written to a manifest),
+    // or a size a manifest can carry, so that what validates also survives a
+    // serialize / parse round trip (R11.5).
+    if (config.staging_pool.max_idle_bytes != StagingPoolConfig::kKeepAllIdleBytes &&
+        static_cast<std::uint64_t>(config.staging_pool.max_idle_bytes) > kLargestExactSize) {
+        error_out.field_path = "staging_pool.max_idle_bytes";
+        error_out.message =
+            "max_idle_bytes must be at most " + std::to_string(kLargestExactSize) + ", got " + std::to_string(config.staging_pool.max_idle_bytes);
+        return AMIO_ERR_MANIFEST_INVALID;
+    }
+
     // worker_pool.threads [0, 256]; zero selects synchronous writes
     if (config.worker_pool.threads > kMaxThreads) {
         error_out.field_path = "worker_pool.threads";
@@ -314,10 +366,12 @@ amio_err_t ConfigLoader::validate(const Config &config, ValidationError &error_o
         return AMIO_ERR_MANIFEST_INVALID;
     }
 
-    // prefetch.depth [1, 1024]
-    if (config.prefetch.depth < kMinPrefetchDepth || config.prefetch.depth > kMaxPrefetchDepth) {
+    // prefetch.depth [0, 1024]; 0 turns look-ahead off.  kMinPrefetchDepth is
+    // 0, so only the upper bound needs a check (a negative manifest value
+    // arrives here as a huge unsigned one and fails it).
+    if (config.prefetch.depth > kMaxPrefetchDepth) {
         error_out.field_path = "prefetch.depth";
-        error_out.message = "depth must be in [1, 1024], got " + std::to_string(config.prefetch.depth);
+        error_out.message = "depth must be in [0, 1024] (0 turns look-ahead off), got " + std::to_string(config.prefetch.depth);
         return AMIO_ERR_MANIFEST_INVALID;
     }
 
@@ -420,6 +474,14 @@ amio_err_t ConfigLoader::populate_from_conf(const conf::Config &manifest, Config
 
         current_key = "staging_pool.max_buffer_count";
         if (manifest.has(current_key)) config_out.staging_pool.max_buffer_count = static_cast<std::size_t>(manifest.get_int(current_key));
+
+        // Optional: absent keeps every released buffer's storage (the default).
+        current_key = "staging_pool.max_idle_bytes";
+        // A byte count, so it is not read with get_int: a bound above 2 GiB is an ordinary value.
+        if (manifest.has(current_key) &&
+            !nonnegative_size(manifest, current_key, "max_idle_bytes", config_out.staging_pool.max_idle_bytes, error_out)) {
+            return AMIO_ERR_MANIFEST_INVALID;
+        }
 
         // -- Worker pool --
         current_key = "worker_pool.threads";
@@ -615,6 +677,10 @@ std::string ConfigLoader::serialize(const Config &config) {
     out << "  buffer_count: " << config.staging_pool.buffer_count << "\n";
     out << "  buffer_capacity_bytes: " << config.staging_pool.buffer_capacity_bytes << "\n";
     out << "  max_buffer_count: " << config.staging_pool.max_buffer_count << "\n";
+    // Written only when set: the default is "keep all", which has no manifest value.
+    if (config.staging_pool.max_idle_bytes != StagingPoolConfig::kKeepAllIdleBytes) {
+        out << "  max_idle_bytes: " << config.staging_pool.max_idle_bytes << "\n";
+    }
 
     out << "worker_pool:\n";
     out << "  threads: " << config.worker_pool.threads << "\n";

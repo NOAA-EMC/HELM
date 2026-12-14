@@ -46,8 +46,8 @@ static bool is_config_expected_valid(const Config &cfg) {
         return false;
     }
 
-    // prefetch.depth [1, 1024]
-    if (cfg.prefetch.depth < 1 || cfg.prefetch.depth > 1024) {
+    // prefetch.depth [0, 1024]
+    if (cfg.prefetch.depth > 1024) {
         return false;
     }
 

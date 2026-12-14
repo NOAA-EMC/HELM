@@ -77,7 +77,7 @@ static rc::Gen<Config> genRangeInvalidManifest() {
                 break;
             }
             case 3: {
-                static const std::vector<std::size_t> bad = {0, 1025, 5000};
+                static const std::vector<std::size_t> bad = {1025, 5000, 100000};
                 cfg.prefetch.depth = *rc::gen::elementOf(bad);
                 break;
             }

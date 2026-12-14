@@ -54,7 +54,7 @@ static bool is_config_expected_valid(const Config &cfg) {
     if (cfg.worker_pool.threads > 256) {
         return false;
     }
-    if (cfg.prefetch.depth < 1 || cfg.prefetch.depth > 1024) {
+    if (cfg.prefetch.depth > 1024) {
         return false;
     }
     if (cfg.prefetch.read_timeout_s < 1 || cfg.prefetch.read_timeout_s > 3600) {

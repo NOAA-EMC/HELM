@@ -10,7 +10,10 @@
 // read path.  It:
 //
 //   * Holds a configurable look-ahead depth N (from manifest,
-//     default 4, range [1, 1024]).
+//     default 4, range [0, 1024]).  N == 0 turns look-ahead off:
+//     a record is fetched when the host asks for it and nothing is
+//     staged ahead, so the queue holds no staging buffer between
+//     reads.
 //   * Tracks completed buffers by timestep (map<int64_t, StagingBuffer*>).
 //   * Tracks pending fetches (set of timesteps being fetched).
 //   * Tracks failed fetches (map<int64_t, amio_err_t>).
@@ -64,7 +67,7 @@ struct VarMeta;
 class PrefetchQueue {
    public:
     // Configuration limits.
-    static constexpr std::size_t kMinDepth = 1;
+    static constexpr std::size_t kMinDepth = 0;  // 0 == no look-ahead
     static constexpr std::size_t kMaxDepth = 1024;
     static constexpr std::size_t kDefaultDepth = 4;
 
@@ -77,7 +80,7 @@ class PrefetchQueue {
     // and backend driver.
     //
     // Parameters:
-    //   depth          - look-ahead depth N in [1, 1024]
+    //   depth          - look-ahead depth N in [0, 1024]; 0 fetches on demand only
     //   read_timeout_s - read timeout in seconds [1, 3600]
     //   pool           - staging pool for buffer acquisition
     //   workers        - worker pool for background fetches (may be null)
@@ -127,6 +130,9 @@ class PrefetchQueue {
     //   * On the first call for this variable the look-ahead window is
     //     kicked off starting at `timestep` (not at 0), so records the host
     //     never reads are never staged.
+    //   * With depth 0 there is no window: every call fetches `timestep`
+    //     itself (through the worker pool when there is one, else on the
+    //     calling thread) and waits for it.
     //
     // Returns:
     //   AMIO_OK with *out_buf set on success.
@@ -138,7 +144,8 @@ class PrefetchQueue {
     // schedule_next -- schedule fetch for timestep T+N if within bounds.
     //
     // Called after a successful read of timestep T to maintain the
-    // look-ahead depth.
+    // look-ahead depth.  With depth 0 it does nothing (T + 0 is the record
+    // just read; fetching it again would stage a buffer nobody asked for).
     void schedule_next(std::int64_t current_timestep);
 
     // mark_complete -- mark a timestep as successfully fetched.
