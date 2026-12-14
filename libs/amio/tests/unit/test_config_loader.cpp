@@ -366,8 +366,54 @@ static void test_staging_max_idle_bytes() {
     amio_err_t rc = ConfigLoader::parse_string(manifest_with("  max_idle_bytes: -1\n", "1"), "yaml", negative, err);
     assert(rc == AMIO_ERR_MANIFEST_INVALID);
     assert(err.field_path == "staging_pool.max_idle_bytes");
+    assert(err.message.find(">= 0") != std::string::npos);
 
     std::cout << "  PASS: test_staging_max_idle_bytes\n";
+}
+
+// staging_pool.max_idle_bytes is a byte count, so it is not limited to what a
+// 32-bit integer holds: whole numbers up to 2^53 - 1 parse and round-trip.
+static void test_staging_max_idle_bytes_above_two_gib() {
+    ValidationError err;
+    const auto three_gib = static_cast<std::size_t>(3221225472ULL);
+    const auto largest = static_cast<std::size_t>(9007199254740991ULL);
+
+    Config big;
+    assert(ConfigLoader::parse_string(manifest_with("  max_idle_bytes: 3221225472\n", "1"), "yaml", big, err) == AMIO_OK);
+    assert(big.staging_pool.max_idle_bytes == three_gib);
+    assert(ConfigLoader::validate(big, err) == AMIO_OK);
+    Config big_again;
+    assert(ConfigLoader::parse_string(ConfigLoader::serialize(big), "yaml", big_again, err) == AMIO_OK);
+    assert(big_again.staging_pool.max_idle_bytes == three_gib);
+    assert(big == big_again);
+
+    Config at_limit;
+    assert(ConfigLoader::parse_string(manifest_with("  max_idle_bytes: 9007199254740991\n", "1"), "yaml", at_limit, err) == AMIO_OK);
+    assert(at_limit.staging_pool.max_idle_bytes == largest);
+    Config at_limit_again;
+    assert(ConfigLoader::parse_string(ConfigLoader::serialize(at_limit), "yaml", at_limit_again, err) == AMIO_OK);
+    assert(at_limit == at_limit_again);
+
+    // Not a whole number, and past what the parser represents exactly.
+    for (const char *bad : {"  max_idle_bytes: 1.5\n", "  max_idle_bytes: 9007199254740993\n", "  max_idle_bytes: many\n"}) {
+        Config refused;
+        err = ValidationError{};
+        assert(ConfigLoader::parse_string(manifest_with(bad, "1"), "yaml", refused, err) == AMIO_ERR_MANIFEST_INVALID);
+        assert(err.field_path == "staging_pool.max_idle_bytes");
+    }
+
+    // validate() holds a struct built in memory to the same range, so what it accepts can be written and read back.
+    Config in_memory = big;
+    in_memory.staging_pool.max_idle_bytes = largest;
+    assert(ConfigLoader::validate(in_memory, err) == AMIO_OK);
+    in_memory.staging_pool.max_idle_bytes = largest + 1;
+    err = ValidationError{};
+    assert(ConfigLoader::validate(in_memory, err) == AMIO_ERR_MANIFEST_INVALID);
+    assert(err.field_path == "staging_pool.max_idle_bytes");
+    in_memory.staging_pool.max_idle_bytes = StagingPoolConfig::kKeepAllIdleBytes;
+    assert(ConfigLoader::validate(in_memory, err) == AMIO_OK);
+
+    std::cout << "  PASS: test_staging_max_idle_bytes_above_two_gib\n";
 }
 
 static void test_prefetch_depth_too_high() {
@@ -1074,6 +1120,7 @@ int main() {
     test_prefetch_depth_too_high();
     test_prefetch_depth_zero_is_accepted();
     test_staging_max_idle_bytes();
+    test_staging_max_idle_bytes_above_two_gib();
     test_read_timeout_too_low();
     test_read_timeout_too_high();
     test_staging_timeout_too_low();

@@ -140,7 +140,8 @@ default. `staging_pool.max_idle_bytes` bounds that: when the storage of
 all free buffers together exceeds it, AMIO frees free buffers' storage,
 largest first, until it fits. With `max_idle_bytes: 0` and
 `prefetch.depth: 0` a dataset holds no staging memory between reads, at
-the price of one allocation per read.
+the price of one allocation per read. The bound is a whole number of
+bytes from 0 to 9007199254740991 (2^53 - 1), so it may exceed 2 GiB.
 
 ### Selective Reads (Bounding Box)
 

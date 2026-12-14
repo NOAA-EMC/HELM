@@ -47,6 +47,17 @@ else()
     if(TensorStore_FOUND AND TARGET TensorStore::tensorstore)
         # Nothing further to do; CONFIG file exposed the imported target.
     elseif(AMIO_FETCH_TENSORSTORE)
+        # A fetched TensorStore exists in this build tree only: its libraries are not installed with AMIO, and the helper target this branch creates
+        # for them is in no export set.  A shared libamio absorbs them.  A static libamio would name them as link requirements, so its export could
+        # not be generated, and no installed package could satisfy them for a consumer.  Stop before fetching anything.
+        if(AMIO_LIBRARY_TYPE STREQUAL "STATIC")
+            message(
+                FATAL_ERROR
+                    "AMIO_LIBRARY_TYPE=STATIC cannot use a fetched TensorStore (AMIO_FETCH_TENSORSTORE=ON and no installed TensorStore package was "
+                    "found): the fetched libraries are not installed with AMIO, so a static libamio could not be exported or consumed. "
+                    "Install TensorStore as a CMake package and point CMAKE_PREFIX_PATH at it, or set AMIO_FORCE_NCZARR=ON to build the Zarr driver "
+                    "on netCDF-c, or build with AMIO_LIBRARY_TYPE=SHARED.")
+        endif()
         include(FetchContent)
         FetchContent_Declare(
             tensorstore

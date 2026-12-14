@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -48,6 +49,7 @@ namespace {
 
 using amio::detail::StagingBuffer;
 using amio::detail::StagingPool;
+using amio::detail::StagingPoolOptions;
 
 struct TestResult {
     int passed = 0;
@@ -497,9 +499,74 @@ void test_retained_byte_ceiling_bounds_and_reclaims_free_capacity() {
     pool.release(grown);
 }
 
-// ---- Tests: max_idle_bytes bounds the storage kept on free buffers ----
+// ---- Tests: the constructor refuses arguments outside its ranges in every build type ----
 
-constexpr std::size_t kNoRetainedCeiling = static_cast<std::size_t>(-1);
+template <typename Construct>
+bool throws_invalid_argument(Construct &&construct) {
+    try {
+        construct();
+    } catch (const std::invalid_argument &) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+void test_constructor_refuses_out_of_range_arguments() {
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(0, 1024, 100); }), "a buffer_count of 0 is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(StagingPool::kMaxBufferCount + 1, 1024, 100); }),
+                "a buffer_count above the hard limit is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(2, 0, 100); }), "a buffer_capacity of 0 is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(2, StagingPool::kMaxBufferCapacity + 1, 100); }),
+                "a buffer_capacity above 1 GiB is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(2, 1024, 0); }), "a timeout of 0 ms is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(2, 1024, StagingPool::kMaxTimeoutMs + 1); }), "a timeout above the limit is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(4, 1024, 100, 2); }), "a slot ceiling below buffer_count is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(4, 1024, 100, StagingPool::kMaxBufferCount + 1); }),
+                "a slot ceiling above the hard limit is refused");
+    EXPECT_TRUE(throws_invalid_argument([] { StagingPool pool(2, 1024, 100, 8, StagingPool::GrowMode::Grow, 512); }),
+                "a retained-byte ceiling below one nominal buffer is refused");
+
+    // The limits themselves are accepted (nothing is committed at construction).
+    StagingPool at_limits(StagingPool::kMaxBufferCount, StagingPool::kMaxBufferCapacity, StagingPool::kMaxTimeoutMs);
+    EXPECT_TRUE(at_limits.total_buffer_count() == StagingPool::kMaxBufferCount, "the largest buffer_count is accepted");
+    EXPECT_TRUE(at_limits.committed_bytes() == 0, "and commits no storage");
+}
+
+// ---- Tests: StagingPoolOptions names every setting ----
+
+void test_options_defaults_match_the_short_constructor() {
+    StagingPool by_position(2, 1024);
+    StagingPool by_name(StagingPoolOptions{.buffer_count = 2, .buffer_capacity = 1024});
+    EXPECT_TRUE(by_name.total_buffer_count() == by_position.total_buffer_count(), "same slot count");
+    EXPECT_TRUE(by_name.buffer_capacity() == by_position.buffer_capacity(), "same nominal capacity");
+    EXPECT_TRUE(by_name.timeout_ms() == StagingPool::kDefaultTimeoutMs && by_position.timeout_ms() == StagingPool::kDefaultTimeoutMs,
+                "the default timeout");
+    EXPECT_TRUE(by_name.max_buffer_count() == StagingPool::kMaxBufferCount && by_position.max_buffer_count() == StagingPool::kMaxBufferCount,
+                "the default slot ceiling");
+    EXPECT_TRUE(by_name.max_retained_bytes() == by_position.max_retained_bytes(), "no retained-byte ceiling");
+    EXPECT_TRUE(by_name.max_idle_bytes() == StagingPool::kKeepAllIdleBytes && by_position.max_idle_bytes() == StagingPool::kKeepAllIdleBytes,
+                "every released buffer keeps its storage");
+}
+
+void test_options_set_each_field() {
+    StagingPool pool(StagingPoolOptions{.buffer_count = 2,
+                                        .buffer_capacity = 512,
+                                        .timeout_ms = 10,
+                                        .max_buffer_count = 8,
+                                        .mode = StagingPool::GrowMode::Bounded,
+                                        .max_retained_bytes = 4096,
+                                        .max_idle_bytes = 1024});
+    EXPECT_TRUE(pool.initial_buffer_count() == 2, "buffer_count");
+    EXPECT_TRUE(pool.buffer_capacity() == 512, "buffer_capacity");
+    EXPECT_TRUE(pool.timeout_ms() == 10, "timeout_ms");
+    EXPECT_TRUE(pool.max_buffer_count() == 2, "Bounded mode makes buffer_count the ceiling");
+    EXPECT_TRUE(pool.max_retained_bytes() == 4096, "max_retained_bytes");
+    EXPECT_TRUE(pool.max_idle_bytes() == 1024, "max_idle_bytes");
+}
+
+// ---- Tests: max_idle_bytes bounds the storage kept on free buffers ----
 
 void test_idle_bound_default_keeps_released_storage() {
     StagingPool pool(2, 1024, 100);
@@ -515,7 +582,7 @@ void test_idle_bound_default_keeps_released_storage() {
 }
 
 void test_idle_bound_zero_frees_storage_on_release() {
-    StagingPool pool(2, 1024, 100, 8, StagingPool::GrowMode::Grow, kNoRetainedCeiling, /*max_idle_bytes=*/0);
+    StagingPool pool(StagingPoolOptions{.buffer_count = 2, .buffer_capacity = 1024, .timeout_ms = 100, .max_buffer_count = 8, .max_idle_bytes = 0});
     EXPECT_TRUE(pool.max_idle_bytes() == 0, "the idle bound is the one given");
 
     StagingBuffer *big = pool.acquire(8192);
@@ -540,7 +607,8 @@ void test_idle_bound_zero_frees_storage_on_release() {
 }
 
 void test_idle_bound_frees_largest_first_down_to_the_bound() {
-    StagingPool pool(3, 1024, 100, 8, StagingPool::GrowMode::Grow, kNoRetainedCeiling, /*max_idle_bytes=*/4096);
+    StagingPool pool(
+        StagingPoolOptions{.buffer_count = 3, .buffer_capacity = 1024, .timeout_ms = 100, .max_buffer_count = 8, .max_idle_bytes = 4096});
     StagingBuffer *a = pool.acquire(4096);
     StagingBuffer *b = pool.acquire(2048);
     StagingBuffer *c = pool.acquire(1024);
@@ -569,7 +637,7 @@ void test_idle_bound_frees_largest_first_down_to_the_bound() {
 }
 
 void test_idle_bound_never_touches_held_buffers() {
-    StagingPool pool(2, 1024, 100, 8, StagingPool::GrowMode::Grow, kNoRetainedCeiling, /*max_idle_bytes=*/0);
+    StagingPool pool(StagingPoolOptions{.buffer_count = 2, .buffer_capacity = 1024, .timeout_ms = 100, .max_buffer_count = 8, .max_idle_bytes = 0});
     StagingBuffer *held = pool.acquire(4096);
     StagingBuffer *other = pool.acquire(4096);
     EXPECT_TRUE(held != nullptr && other != nullptr, "two buffers acquired");
@@ -593,6 +661,43 @@ void test_idle_bound_never_touches_held_buffers() {
     EXPECT_TRUE(pool.committed_bytes() == 0, "it is freed when the last reference goes");
 }
 
+// A trim that frees some free buffers and keeps others leaves the free list in
+// the order the best-fit search relies on: the smallest kept buffer that fits
+// is the one reused, and the freed slots are the ones committed afresh.
+void test_idle_trim_keeps_the_free_list_in_best_fit_order() {
+    StagingPool pool(
+        StagingPoolOptions{.buffer_count = 4, .buffer_capacity = 1024, .timeout_ms = 100, .max_buffer_count = 8, .max_idle_bytes = 3072});
+    StagingBuffer *huge = pool.acquire(8192);
+    StagingBuffer *large = pool.acquire(4096);
+    StagingBuffer *medium = pool.acquire(2048);
+    StagingBuffer *small = pool.acquire(1024);
+    EXPECT_TRUE(huge != nullptr && large != nullptr && medium != nullptr && small != nullptr, "four buffers acquired");
+
+    pool.release(small);
+    pool.release(medium);
+    EXPECT_TRUE(pool.idle_committed_bytes() == 1024 + 2048, "idle storage at the bound is kept");
+    // Two releases that each put the list over the bound: each frees the buffer just released, the largest.
+    pool.release(huge);
+    pool.release(large);
+    EXPECT_TRUE(pool.idle_committed_bytes() == 1024 + 2048, "the two largest idle buffers were freed");
+    EXPECT_TRUE(pool.allocated_buffer_count() == 2, "two free buffers keep their storage, two do not");
+    EXPECT_TRUE(pool.free_buffer_count() == 4, "all four slots are free");
+
+    StagingBuffer *fits_small = pool.acquire(1024);
+    EXPECT_TRUE(fits_small != nullptr && fits_small->capacity_bytes == 1024, "the smallest kept buffer that fits is reused, not the 2048 one");
+    StagingBuffer *fits_medium = pool.acquire(1500);
+    EXPECT_TRUE(fits_medium != nullptr && fits_medium->capacity_bytes == 2048, "then the 2048 one");
+    EXPECT_TRUE(pool.committed_bytes() == 1024 + 2048, "neither reuse commits anything new");
+    StagingBuffer *fresh = pool.acquire(4096);
+    EXPECT_TRUE(fresh != nullptr && fresh->capacity_bytes == 4096, "a freed slot is committed afresh at the size asked for");
+    EXPECT_TRUE(pool.total_buffer_count() == 4, "without growing the pool");
+
+    pool.release(fits_small);
+    pool.release(fits_medium);
+    pool.release(fresh);
+    EXPECT_TRUE(pool.idle_committed_bytes() == 1024 + 2048, "and the bound holds again once everything is released");
+}
+
 }  // namespace
 
 int main() {
@@ -612,10 +717,14 @@ int main() {
     test_growth_preserves_outstanding_pointers();
     test_concurrent_acquire_release();
     test_retained_byte_ceiling_bounds_and_reclaims_free_capacity();
+    test_constructor_refuses_out_of_range_arguments();
+    test_options_defaults_match_the_short_constructor();
+    test_options_set_each_field();
     test_idle_bound_default_keeps_released_storage();
     test_idle_bound_zero_frees_storage_on_release();
     test_idle_bound_frees_largest_first_down_to_the_bound();
     test_idle_bound_never_touches_held_buffers();
+    test_idle_trim_keeps_the_free_list_in_best_fit_order();
 
     std::fprintf(stdout, "test_staging_pool: passed=%d failed=%d\n", g_result.passed, g_result.failed);
 

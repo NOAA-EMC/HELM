@@ -27,7 +27,7 @@
 //       buffer_capacity   [1, 1 GiB]
 //       threads           [0, 256] (0 selects synchronous writes)
 //       prefetch.depth    [0, 1024] (0 turns look-ahead off)
-//       max_idle_bytes    >= 0 (optional; absent keeps all idle storage)
+//       max_idle_bytes    [0, 2^53 - 1] (optional; absent keeps all idle storage)
 //       read_timeout_s    [1, 3600]
 //       staging_timeout_ms[1, 60000]
 //   * Enforcement of lossless-codec allow-list (R11.6, R11.7).
@@ -89,7 +89,7 @@ struct StagingPoolConfig {
     std::size_t buffer_count = 16;                   // [1, 4096]
     std::size_t buffer_capacity_bytes = 1048576;     // [1, 1 GiB] (default 1 MiB)
     std::size_t max_buffer_count = 4096;             // [buffer_count, 4096]
-    std::size_t max_idle_bytes = kKeepAllIdleBytes;  // >= 0; absent from the manifest == keep all
+    std::size_t max_idle_bytes = kKeepAllIdleBytes;  // [0, 2^53 - 1]; absent from the manifest == keep all
 };
 
 /** @brief Manifest worker settings; zero threads selects synchronous writes without a worker pool. */

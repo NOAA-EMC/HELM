@@ -119,6 +119,8 @@ struct StagingBuffer {
 // max(committed capacities)`.  In Bounded mode the pool keeps the original
 // contract: an exhausted free list blocks on the condition variable and
 // times out to AMIO_ERR_STAGING_BACKPRESSURE.
+struct StagingPoolOptions;
+
 class StagingPool {
    public:
     // Configuration limits (from design.md / requirements).
@@ -139,37 +141,21 @@ class StagingPool {
     // up to max_buffer_count; Bounded keeps the historical hard limit.
     enum class GrowMode : bool { Bounded = false, Grow = true };
 
+    // Construct a pool from named settings (StagingPoolOptions, below).  An
+    // argument outside its range throws std::invalid_argument, in every build type: a pool is
+    // constructed once per amio_init, so the checks cost nothing that matters.
+    explicit StagingPool(const StagingPoolOptions &options);
+
     // Construct a pool with `buffer_count` buffers, each of
     // `buffer_capacity` bytes, and a staging timeout of
-    // `timeout_ms` milliseconds.  Auto-grow is ENABLED up to
-    // `kMaxBufferCount` slots.
-    //
-    // Preconditions (enforced by assertions in debug builds;
-    // callers are expected to validate via Config_Loader before
-    // constructing):
-    //   buffer_count    in [kMinBufferCount, kMaxBufferCount]
-    //   buffer_capacity in [kMinBufferCapacity, kMaxBufferCapacity]
-    //   timeout_ms      in [kMinTimeoutMs, kMaxTimeoutMs]
+    // `timeout_ms` milliseconds; every other setting is StagingPoolOptions' default.
     StagingPool(std::size_t buffer_count, std::size_t buffer_capacity, std::int64_t timeout_ms = kDefaultTimeoutMs);
 
-    // Construct a pool with an explicit slot-count policy.
-    //   mode == Grow:    `max_buffer_count` is the hard ceiling for
-    //                    auto-grown slots (must be >= buffer_count and
-    //                    <= kMaxBufferCount).
-    //   mode == Bounded: `max_buffer_count` is ignored; the pool never
-    //                    exceeds `buffer_count` slots and an exhausted
-    //                    pool times out to backpressure (R2.6).
-    //
-    // `max_idle_bytes` bounds the storage kept on buffers nobody holds.  A
-    // released buffer normally keeps its storage for the next acquire; when
-    // the storage of all free buffers together exceeds this bound, release
-    // frees free buffers' storage, largest first, until it fits.  0 frees
-    // every buffer's storage as soon as it is released, so the pool holds
-    // memory only while a task or a view holds a buffer.  The default,
-    // kKeepAllIdleBytes, never frees.  Buffers in use are never touched.
+    // Construct a pool with an explicit slot-count policy; shorthand for the
+    // same StagingPoolOptions fields.  Settings added since (max_idle_bytes)
+    // are set by name through StagingPoolOptions.
     StagingPool(std::size_t buffer_count, std::size_t buffer_capacity, std::int64_t timeout_ms, std::size_t max_buffer_count,
-                GrowMode mode = GrowMode::Grow, std::size_t max_retained_bytes = static_cast<std::size_t>(-1),
-                std::size_t max_idle_bytes = kKeepAllIdleBytes);
+                GrowMode mode = GrowMode::Grow, std::size_t max_retained_bytes = static_cast<std::size_t>(-1));
 
     // Non-copyable, non-movable (owns raw memory).
     StagingPool(const StagingPool &) = delete;
@@ -274,8 +260,10 @@ class StagingPool {
     bool ensure_storage(std::size_t buf_idx, std::size_t required_bytes);
 
     // Free the storage of free buffers, largest first, until what the free
-    // list keeps committed fits max_idle_bytes_.  Caller must hold mu_.
-    void trim_idle();
+    // list keeps committed fits max_idle_bytes_.  Caller must hold mu_.  The
+    // storage freed is moved into `deferred` rather than destroyed here, so
+    // the caller returns it to the allocator after it has released mu_.
+    void trim_idle(std::unique_ptr<std::byte[]> &deferred);
 
     mutable std::mutex mu_;
     std::condition_variable cv_;
@@ -301,6 +289,43 @@ class StagingPool {
     std::size_t max_retained_bytes_;
     std::size_t max_idle_bytes_;
     bool grow_warned_ = false;  // one-time WARN past the configured count
+};
+
+// StagingPoolOptions -- every setting of a StagingPool, by name.
+// `buffer_count` and `buffer_capacity` have no usable default and must be
+// given; the rest default to an auto-growing pool that keeps what it has
+// committed.  The limits named below are StagingPool's constants.
+//
+//   buffer_count       initial slots, in [kMinBufferCount, kMaxBufferCount]
+//   buffer_capacity    nominal bytes per buffer, in [kMinBufferCapacity,
+//                      kMaxBufferCapacity]
+//   timeout_ms         staging timeout, in [kMinTimeoutMs, kMaxTimeoutMs]
+//   max_buffer_count   hard ceiling for auto-grown slots, in
+//                      [buffer_count, kMaxBufferCount] in either mode.  In
+//                      Bounded mode the pool never exceeds `buffer_count`
+//                      slots and an exhausted pool times out to
+//                      backpressure (R2.6).
+//   mode               slot-count policy (see StagingPool::GrowMode)
+//   max_retained_bytes ceiling on the storage of all buffers together;
+//                      at least `buffer_capacity`
+//   max_idle_bytes     bounds the storage kept on buffers nobody holds.  A
+//                      released buffer normally keeps its storage for the
+//                      next acquire; when the storage of all free buffers
+//                      together exceeds this bound, release frees free
+//                      buffers' storage, largest first, until it fits.  0
+//                      frees every buffer's storage as soon as it is
+//                      released, so the pool holds memory only while a
+//                      task or a view holds a buffer.  The default,
+//                      kKeepAllIdleBytes, never frees.  Buffers in use
+//                      are never touched.
+struct StagingPoolOptions {
+    std::size_t buffer_count = 0;     // required
+    std::size_t buffer_capacity = 0;  // required
+    std::int64_t timeout_ms = StagingPool::kDefaultTimeoutMs;
+    std::size_t max_buffer_count = StagingPool::kMaxBufferCount;
+    StagingPool::GrowMode mode = StagingPool::GrowMode::Grow;
+    std::size_t max_retained_bytes = static_cast<std::size_t>(-1);
+    std::size_t max_idle_bytes = StagingPool::kKeepAllIdleBytes;
 };
 
 }  // namespace amio::detail

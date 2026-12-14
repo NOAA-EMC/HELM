@@ -25,7 +25,8 @@
 include(CMakeFindDependencyMacro)
 
 # AMIO's implementation dependencies remain private at compile time, but
-# consumers of the shared library need their imported link/runtime targets.
+# consumers need their imported link/runtime targets: a shared libamio for
+# its DSO closure, a static libamio because the consumer does the linking.
 find_dependency(CONF REQUIRED)
 find_dependency(HALO REQUIRED)
 find_dependency(LOGS REQUIRED)
@@ -41,6 +42,10 @@ if(NOT "@AMIO_MEMORY_BACKEND_TARGET@" STREQUAL "")
 endif()
 if("@AMIO_HAS_TENSORSTORE@" STREQUAL "TRUE")
     find_dependency(TensorStore CONFIG)
+endif()
+# Static only: the exported driver_netcdf archive names netCDF::netcdf-cxx4.
+if("@AMIO_STATIC_NEEDS_NETCDF_CXX@" STREQUAL "TRUE")
+    find_dependency(netCDFCxx CONFIG)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/AMIOTargets.cmake")

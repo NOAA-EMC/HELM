@@ -662,7 +662,7 @@ void test_depth_zero_reads_the_requested_selection() {
 void test_depth_zero_with_idle_bound_zero_leaves_nothing_committed() {
     std::cout << "  test_depth_zero_with_idle_bound_zero_leaves_nothing_committed... ";
 
-    StagingPool pool(2, 1024, 5000, 8, StagingPool::GrowMode::Grow, static_cast<std::size_t>(-1), /*max_idle_bytes=*/0);
+    StagingPool pool(StagingPoolOptions{.buffer_count = 2, .buffer_capacity = 1024, .timeout_ms = 5000, .max_buffer_count = 8, .max_idle_bytes = 0});
     MockBackendDriver driver;
     PrefetchQueue pq(0, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
 
@@ -684,7 +684,7 @@ void test_depth_zero_with_idle_bound_zero_leaves_nothing_committed() {
 void test_depth_one_holds_one_record_between_reads() {
     std::cout << "  test_depth_one_holds_one_record_between_reads... ";
 
-    StagingPool pool(2, 1024, 5000, 8, StagingPool::GrowMode::Grow, static_cast<std::size_t>(-1), /*max_idle_bytes=*/0);
+    StagingPool pool(StagingPoolOptions{.buffer_count = 2, .buffer_capacity = 1024, .timeout_ms = 5000, .max_buffer_count = 8, .max_idle_bytes = 0});
     MockBackendDriver driver;
     PrefetchQueue pq(1, 60, &pool, nullptr, &driver, 1, "var", kVarInfo, 10);
 

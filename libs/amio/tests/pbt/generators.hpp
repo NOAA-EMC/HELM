@@ -149,6 +149,14 @@ struct Arbitrary<amio::detail::Config> {
             // Auto-grow ceiling: [buffer_count, 4096] (validate() requires
             // max >= count so the pool can always hold its provisioned slots).
             cfg.staging_pool.max_buffer_count = *gen::inRange<std::size_t>(cfg.staging_pool.buffer_count, 4097);
+            // Idle bound: absent ("keep all", which serialize() does not
+            // write), 0 (free on release), a small bound, or one above
+            // INT_MAX -- it is a byte count, not an `int` -- up to the largest
+            // size a manifest carries (2^53 - 1).
+            cfg.staging_pool.max_idle_bytes =
+                *gen::oneOf(gen::just(std::size_t{amio::detail::StagingPoolConfig::kKeepAllIdleBytes}), gen::just(std::size_t{0}),
+                            gen::inRange<std::size_t>(1, 1048577),
+                            gen::inRange<std::size_t>(static_cast<std::size_t>(2147483648ULL), static_cast<std::size_t>(9007199254740992ULL)));
 
             // Worker pool: threads [0, 256]
             cfg.worker_pool.threads = *gen::inRange<std::size_t>(0, 257);

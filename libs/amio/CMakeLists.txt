@@ -10,14 +10,15 @@
 # * `amio_public_headers` is the only target that downstream consumers of `libamio` ever see on their include path.  Its INTERFACE_INCLUDE_DIRECTORIES
 #   is restricted to the C99-only include tree (R10.1, R10.2, R13.6).
 #
-# * `amio_core` (SHARED, libamio.so) PRIVATE-links every C++ dependency (HELM::CONF, HELM::HALO, HELM::LOGS, kokkos/mdspan, MPI, optionally
-#   TensorStore, netCDF-cxx4, nceplibs-g2c).  None of those headers leak through the public surface.
+# * `amio_core` (libamio.so by default; libamio.a with AMIO_LIBRARY_TYPE=STATIC) PRIVATE-links every C++ dependency (HELM::CONF, HELM::HALO,
+#   HELM::LOGS, kokkos/mdspan, MPI, optionally TensorStore, netCDF-cxx4, nceplibs-g2c).  None of those headers leak through the public surface.
 #
-# * `driver_netcdf`, `driver_zarr`, `driver_grib2` are STATIC archives that are PRIVATE-linked into `amio_core`.  They are never installed and never
-#   visible to consumers.
+# * `driver_netcdf`, `driver_zarr`, `driver_grib2` are STATIC archives that are PRIVATE-linked into `amio_core`.  A shared build absorbs them: they
+#   are not installed and not visible to consumers.  A static build installs and exports them, because a static `amio_core` names them as link
+#   requirements; their headers stay private either way.
 #
-# * `amio_fortran` (STATIC) depends only on `amio_public_headers` and on libamio.so's exported `extern "C"` symbols.  No C++ symbols are reachable
-#   from Fortran link units (R10.4, R10.5).
+# * `amio_fortran` (STATIC) depends only on `amio_public_headers` and on libamio's `extern "C"` symbols.  No C++ symbols are reachable from Fortran
+#   link units (R10.4, R10.5).
 #
 # * `install(EXPORT)` produces `AMIOConfig.cmake` and an associated targets file so `find_package(AMIO)` provides imported targets with no manual
 #   include / link / flag plumbing (R13.1).
@@ -262,6 +263,8 @@ endif()
 # ####################################################################################################################################################
 
 option(AMIO_FORCE_NCZARR "Skip TensorStore discovery; build Zarr_Driver in NCZarr fallback mode" OFF)
+# A fetched TensorStore lives in the build tree only, so it serves a shared libamio (which absorbs it) and is refused for a static one: see
+# cmake/FindTensorStore.cmake.
 option(AMIO_FETCH_TENSORSTORE "Fetch pinned TensorStore v0.1.86 for backend qualification when no package is installed" OFF)
 
 # Custom find module -- emits AMIO_HAS_TENSORSTORE and TensorStore_REASON.
@@ -478,10 +481,11 @@ if(g2c_FOUND)
 endif()
 
 # ####################################################################################################################################################
-# Target 2: amio_core (SHARED, libamio.so)
+# Target 2: amio_core (libamio.so, or libamio.a with AMIO_LIBRARY_TYPE=STATIC)
 #
 # AMIO_Core owns the C-Boundary, handle table, Staging_Pool, Worker_Pool, Backend_Factory, Config_Loader, and exception bridge. It links the static
-# driver archives PRIVATELY so the drivers do not appear in the install tree and their headers are never reachable by consumers.
+# driver archives PRIVATELY, so their headers are never reachable by consumers.  A shared libamio absorbs the archives and they do not appear in the
+# install tree; a static libamio cannot, so its install tree holds them as link requirements of AMIO::amio_core (see "Install + export").
 # ####################################################################################################################################################
 
 add_library(
@@ -613,10 +617,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND AMIO_LIBRARY_TYPE STREQUAL "SHARED")
     target_link_options(amio_core PRIVATE "-Wl,--exclude-libs,ALL")
 endif()
 
+# mdspan is header-only: it is needed to compile amio_core and by nothing that links it.  BUILD_INTERFACE keeps it out of the export, where a static
+# amio_core would otherwise name it as a link requirement that AMIOConfig.cmake does not find for the consumer.
 if(TARGET std::mdspan)
-    target_link_libraries(amio_core PRIVATE std::mdspan)
+    target_link_libraries(amio_core PRIVATE "$<BUILD_INTERFACE:std::mdspan>")
 elseif(TARGET mdspan::mdspan)
-    target_link_libraries(amio_core PRIVATE mdspan::mdspan)
+    target_link_libraries(amio_core PRIVATE "$<BUILD_INTERFACE:mdspan::mdspan>")
 endif()
 if(MPI_CXX_FOUND)
     target_link_libraries(amio_core PRIVATE MPI::MPI_CXX)
@@ -758,12 +764,13 @@ endif()
 # ####################################################################################################################################################
 # Install + export
 #
-# Produces: * libamio.so + AMIO::amio_core imported target * amio_public_headers INTERFACE target (no artifact, just headers) * amio_fortran static
-# archive + .mod files * AMIOConfig.cmake + AMIOConfigVersion.cmake + AMIOTargets.cmake
+# Produces: * libamio.so (or libamio.a) + AMIO::amio_core imported target * amio_public_headers INTERFACE target (no artifact, just headers) *
+# amio_fortran static archive + .mod files * AMIOConfig.cmake + AMIOConfigVersion.cmake + AMIOTargets.cmake
 #
-# Backend driver static archives (`driver_netcdf`, `driver_zarr`, `driver_grib2`) are PRIVATE to libamio and are NOT installed - they are not part of
-# AMIO's public coupling surface (R4.8).  Likewise, none of CONF / HALO / LOGS / TensorStore / netCDF / g2c are exported as transitive requirements of
-# AMIOConfig.cmake (R13.6).
+# Backend driver static archives (`driver_netcdf`, `driver_zarr`, `driver_grib2`) are PRIVATE to libamio and are not part of AMIO's public coupling
+# surface (R4.8): a shared install does not hold them, and a static install holds them only as link requirements of AMIO::amio_core.  CONF / HALO /
+# LOGS / TensorStore / netCDF / g2c are exported as link-only requirements (no include directories, no definitions; R13.6), and AMIOConfig.cmake finds
+# each one that the export names.
 # ####################################################################################################################################################
 
 install(
@@ -798,6 +805,13 @@ install(
     FILE AMIOTargets.cmake
     NAMESPACE AMIO::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/AMIO)
+
+# A static driver_netcdf that was linked to netCDF-cxx4 names netCDF::netcdf-cxx4 as a link requirement, so the package config must find it for the
+# consumer.  A shared libamio has already resolved it.
+set(AMIO_STATIC_NEEDS_NETCDF_CXX FALSE)
+if(AMIO_LIBRARY_TYPE STREQUAL "STATIC" AND netCDFCxx_FOUND)
+    set(AMIO_STATIC_NEEDS_NETCDF_CXX TRUE)
+endif()
 
 configure_package_config_file(${CMAKE_CURRENT_SOURCE_DIR}/cmake/AMIOConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/AMIOConfig.cmake
                               INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/AMIO)

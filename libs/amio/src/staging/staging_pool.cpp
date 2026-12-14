@@ -27,27 +27,55 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace amio::detail {
 
+namespace {
+
+// Refuse a constructor argument that is outside its range.  These were
+// assertions, which an optimized libamio compiles out; a pool is built once
+// per amio_init, so the checks run in every build type.
+template <typename T>
+void require_in_range(const char *name, T value, T lowest, T highest) {
+    if (value < lowest || value > highest) {
+        throw std::invalid_argument(std::string("StagingPool: ") + name + " must be in [" + std::to_string(lowest) + ", " + std::to_string(highest) +
+                                    "], got " + std::to_string(value));
+    }
+}
+
+}  // namespace
+
 StagingPool::StagingPool(std::size_t buffer_count, std::size_t buffer_capacity, std::int64_t timeout_ms)
-    : StagingPool(buffer_count, buffer_capacity, timeout_ms, kMaxBufferCount, GrowMode::Grow, static_cast<std::size_t>(-1), kKeepAllIdleBytes) {}
+    : StagingPool(StagingPoolOptions{.buffer_count = buffer_count, .buffer_capacity = buffer_capacity, .timeout_ms = timeout_ms}) {}
 
 StagingPool::StagingPool(std::size_t buffer_count, std::size_t buffer_capacity, std::int64_t timeout_ms, std::size_t max_buffer_count, GrowMode mode,
-                         std::size_t max_retained_bytes, std::size_t max_idle_bytes)
-    : buffer_count_(buffer_count),
-      buffer_capacity_(buffer_capacity),
-      timeout_ms_(timeout_ms),
-      grow_mode_(mode),
-      max_retained_bytes_(max_retained_bytes),
-      max_idle_bytes_(max_idle_bytes) {
-    assert(buffer_count >= kMinBufferCount && buffer_count <= kMaxBufferCount);
-    assert(buffer_capacity >= kMinBufferCapacity && buffer_capacity <= kMaxBufferCapacity);
-    assert(timeout_ms >= kMinTimeoutMs && timeout_ms <= kMaxTimeoutMs);
-    assert(max_buffer_count >= buffer_count);
-    assert(max_buffer_count <= kMaxBufferCount);
+                         std::size_t max_retained_bytes)
+    : StagingPool(StagingPoolOptions{.buffer_count = buffer_count,
+                                     .buffer_capacity = buffer_capacity,
+                                     .timeout_ms = timeout_ms,
+                                     .max_buffer_count = max_buffer_count,
+                                     .mode = mode,
+                                     .max_retained_bytes = max_retained_bytes}) {}
+
+StagingPool::StagingPool(const StagingPoolOptions &options)
+    : buffer_count_(options.buffer_count),
+      buffer_capacity_(options.buffer_capacity),
+      timeout_ms_(options.timeout_ms),
+      grow_mode_(options.mode),
+      max_retained_bytes_(options.max_retained_bytes),
+      max_idle_bytes_(options.max_idle_bytes) {
+    const std::size_t buffer_count = options.buffer_count;
+    const std::size_t max_buffer_count = options.max_buffer_count;
+    const GrowMode mode = options.mode;
+    require_in_range("buffer_count", buffer_count, kMinBufferCount, kMaxBufferCount);
+    require_in_range("buffer_capacity", options.buffer_capacity, kMinBufferCapacity, kMaxBufferCapacity);
+    require_in_range("timeout_ms", options.timeout_ms, kMinTimeoutMs, kMaxTimeoutMs);
+    // Checked in either mode, as the assertions were; Bounded mode then makes buffer_count the ceiling.
+    require_in_range("max_buffer_count", max_buffer_count, buffer_count, kMaxBufferCount);
     if (max_retained_bytes_ < buffer_capacity_) {
-        throw std::invalid_argument("staging byte ceiling must fit at least one nominal buffer");
+        throw std::invalid_argument("StagingPool: max_retained_bytes must fit at least one nominal buffer (buffer_capacity " +
+                                    std::to_string(buffer_capacity_) + "), got " + std::to_string(max_retained_bytes_));
     }
 
     // Bounded mode: the configured count IS the hard limit.
@@ -160,6 +188,9 @@ StagingBuffer *StagingPool::acquire(std::size_t required_bytes) {
 void StagingPool::release(StagingBuffer *buf) {
     assert(buf != nullptr);
 
+    // Storage the idle bound frees.  Declared before the lock so it is
+    // destroyed after it: the allocator is called with mu_ released.
+    std::unique_ptr<std::byte[]> freed;
     std::lock_guard<std::mutex> lock(mu_);
 
     assert(buf->ref_count > 0);
@@ -179,7 +210,7 @@ void StagingPool::release(StagingBuffer *buf) {
         free_list_.insert(it, buf_idx);
 
         // Keep no more idle storage than the configured bound.
-        trim_idle();
+        trim_idle(freed);
 
         // Notify one waiting thread that a buffer is available.
         cv_.notify_one();
@@ -330,27 +361,44 @@ bool StagingPool::ensure_storage(std::size_t buf_idx, std::size_t required_bytes
     return true;
 }
 
-void StagingPool::trim_idle() {
+void StagingPool::trim_idle(std::unique_ptr<std::byte[]> &deferred) {
     if (max_idle_bytes_ == kKeepAllIdleBytes) return;
     std::size_t idle = 0;
     for (const auto idx : free_list_) idle += buffers_[idx].capacity_bytes;
     if (idle <= max_idle_bytes_) return;
 
-    const auto by_capacity = [this](std::size_t a, std::size_t b) { return buffers_[a].capacity_bytes < buffers_[b].capacity_bytes; };
-    std::sort(free_list_.begin(), free_list_.end(), by_capacity);
+    // The free list is in ascending order of capacity whenever mu_ is
+    // released: release() inserts in order, and every path that changes a
+    // free buffer's capacity (ensure_storage, remove_from_free_list) sorts
+    // before it returns to a point where the lock can be dropped.
+    assert(std::is_sorted(free_list_.begin(), free_list_.end(),
+                          [this](std::size_t a, std::size_t b) { return buffers_[a].capacity_bytes < buffers_[b].capacity_bytes; }));
+
     // Largest first: the fewest buffers lose their storage, and the small
     // ones, which are the cheapest to keep, stay ready for the next acquire.
     // Every buffer here is free (ref_count == 0), so no view or task
     // references the storage being freed.
-    for (auto it = free_list_.rbegin(); it != free_list_.rend() && idle > max_idle_bytes_; ++it) {
+    auto it = free_list_.rbegin();
+    for (; it != free_list_.rend() && idle > max_idle_bytes_; ++it) {
         StagingBuffer &b = buffers_[*it];
         if (b.data == nullptr) break;  // only uncommitted slots are left
         idle -= b.capacity_bytes;
-        storage_[*it].reset();
+        // The list was within the bound before this release added one buffer
+        // to it, and the largest free buffer is at least as large as the one
+        // added, so freeing the largest always suffices.  Its storage goes to
+        // the caller, who destroys it once mu_ is released.  Were more ever
+        // needed, they are freed here.
+        if (!deferred) {
+            deferred = std::move(storage_[*it]);
+        } else {
+            storage_[*it].reset();
+        }
         b.data = nullptr;
         b.capacity_bytes = 0;
     }
-    std::sort(free_list_.begin(), free_list_.end(), by_capacity);
+    // The buffers that lost their storage are the tail of the list and now
+    // have capacity 0, which sorts first: rotate them to the front.
+    std::rotate(free_list_.begin(), it.base(), free_list_.end());
 }
 
 StagingBuffer *StagingPool::remove_from_free_list(std::size_t free_idx) {

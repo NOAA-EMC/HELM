@@ -109,7 +109,7 @@ Key CMake options:
 | `AMIO_BUILD_EXAMPLES` | OFF | Build C/Fortran examples |
 | `AMIO_BUILD_DOCS` | OFF | Build MkDocs documentation site |
 | `AMIO_FORCE_NCZARR` | OFF | Skip TensorStore; use NCZarr fallback |
-| `AMIO_LIBRARY_TYPE` | SHARED | `SHARED` builds `libamio.so`; `STATIC` builds `libamio.a` for a host that links everything into one static executable, and makes the LOGS built from this checkout static too unless `LOGS_LIBRARY_TYPE` says otherwise |
+| `AMIO_LIBRARY_TYPE` | SHARED | `SHARED` builds `libamio.so`; `STATIC` builds `libamio.a` for a host that links everything into one static executable, and makes the LOGS built from this checkout static too unless `LOGS_LIBRARY_TYPE` says otherwise. `STATIC` is refused with a fetched TensorStore (`AMIO_FETCH_TENSORSTORE=ON` and no installed package): use an installed TensorStore package or `AMIO_FORCE_NCZARR=ON` |
 | `AMIO_HAS_TENSORSTORE` | Auto | Auto-detected; set OFF to force NCZarr |
 
 ### Docker (Development Container)
@@ -221,7 +221,7 @@ Exported targets:
 
 | Target | Type | Provides |
 |--------|------|----------|
-| `AMIO::amio_core` | Shared (libamio.so) | C99 API + all backends |
+| `AMIO::amio_core` | Shared (libamio.so), or static (libamio.a) with `AMIO_LIBRARY_TYPE=STATIC` | C99 API + all backends |
 | `AMIO::amio_fortran` | Static | iso_c_binding module + libamio link |
 | `AMIO::public_headers` | Interface | C99 headers only (no link) |
 
