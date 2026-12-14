@@ -46,12 +46,18 @@ auto vertical_numpy(View view) {
     nb::capsule owner(ptr, [](void *p) noexcept { delete[] static_cast<double *>(p); });
     return nb::ndarray<nb::numpy, double>(ptr, View::rank, shape, std::move(owner));
 }
-/// @brief Adapt an optional caller-provided workspace array, or None for scratch.
-inline HostVerticalConservative::Field vertical_workspace(nb::object work) {
+using VerticalWorkspace = nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+
+inline VerticalWorkspace vertical_workspace(const nb::object &work) {
     if (work.is_none()) return {};
-    auto a = nb::cast<nb::ndarray<double, nb::ndim<2>, nb::c_contig, nb::device::cpu>>(work, false);
-    axis::python_exec::require_aligned(a.data());
-    return HostVerticalConservative::Field(a.data(), a.shape(0), a.shape(1));
+    auto array = nb::cast<VerticalWorkspace>(work, false);
+    axis::python_exec::require_aligned(array.data());
+    return array;
+}
+
+inline HostVerticalConservative::Field vertical_workspace_view(const VerticalWorkspace &array) {
+    if (!array.is_valid()) return {};
+    return HostVerticalConservative::Field(array.data(), array.shape(0), array.shape(1));
 }
 /// @brief Register the conservative vertical operator class and factory on a module.
 inline void bind_vertical_conservative(nb::module_ &m) {
@@ -65,7 +71,7 @@ inline void bind_vertical_conservative(nb::module_ &m) {
                 auto dst = [&] {
                     nb::gil_scoped_release release;
                     HostVerticalConservative::Field output("vertical_python_output", op.columns(), op.destination_layers());
-                    op.apply(src, output, vertical_order(method), vertical_norm(norm), work);
+                    op.apply(src, output, vertical_order(method), vertical_norm(norm), vertical_workspace_view(work));
                     return output;
                 }();
                 return vertical_numpy(dst);
@@ -79,7 +85,7 @@ inline void bind_vertical_conservative(nb::module_ &m) {
                 const auto work = vertical_workspace(workspace);
                 auto integral = [&] {
                     nb::gil_scoped_release release;
-                    return op.covered_source_integral(src, vertical_order(method), work);
+                    return op.covered_source_integral(src, vertical_order(method), vertical_workspace_view(work));
                 }();
                 return vertical_numpy(integral);
             },

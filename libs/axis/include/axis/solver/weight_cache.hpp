@@ -217,17 +217,16 @@ struct WeightCache {
                 endian_name(endian) + ", native is " + endian_name(native_endian) + ")");
         }
 
-        // Validate total blob size
-        const std::size_t expected_size =
-            compute_blob_size(static_cast<std::size_t>(n_src), static_cast<std::size_t>(n_dst), static_cast<std::size_t>(nnz));
-
-        if (buf_size < expected_size) {
-            throw std::runtime_error(
-                "axis::solver::WeightCache::deserialize: blob size mismatch "
-                "(buf_size=" +
-                std::to_string(buf_size) + ", expected=" + std::to_string(expected_size) + " for n_src=" + std::to_string(n_src) +
-                ", n_dst=" + std::to_string(n_dst) + ", nnz=" + std::to_string(nnz) + ")");
-        }
+        // Consume each byte count against the remaining buffer before multiplying.
+        std::size_t remaining = buf_size - HEADER_SIZE;
+        const auto consume = [&remaining](uint64_t count, std::size_t element_bytes) {
+            if (count > remaining / element_bytes)
+                throw std::runtime_error("axis::solver::WeightCache::deserialize: blob size mismatch");
+            remaining -= static_cast<std::size_t>(count) * element_bytes;
+        };
+        consume(nnz, sizeof(double) + 2 * sizeof(index_t));
+        consume(n_src, 2 * sizeof(double));
+        consume(n_dst, 2 * sizeof(double));
 
         // ── Read body arrays into host Views ─────────────────────────────────
         Kokkos::View<double *, Kokkos::HostSpace> h_factor_list("weight_cache::factor_list", nnz);

@@ -508,3 +508,34 @@ def test_numpy_transform_preserves_float32_and_skipna(sample_grids):
         assert actual.dtype == np.float32
         np.testing.assert_array_equal(actual.reshape(expected.shape), expected)
     assert np.isfinite(expected).all()
+
+
+def test_single_field_numpy_integer_transform_preserves_fractional_result():
+    source = xr.Dataset(coords={"lon": [0.0, 10.0, 20.0], "lat": [0.0, 10.0, 20.0]})
+    target = xr.Dataset(coords={"lon": [5.0, 15.0], "lat": [5.0, 15.0]})
+    values = np.tile(np.arange(3), (3, 1))
+    regridder = axis.Regridder(source, target, method="bilinear")
+    for array in (values, values.ravel()):
+        result = regridder.transform(array)
+        assert result.dtype == np.float64
+        np.testing.assert_allclose(result, [[0.5, 1.5], [0.5, 1.5]])
+
+
+@pytest.mark.parametrize("index_kind", ["row", "column"])
+def test_weights_file_rejects_out_of_range_indices(sample_grids, tmp_path, index_kind):
+    source, target = sample_grids
+    regridder = axis.Regridder(source, target, method="bilinear")
+    matrix = regridder._weights_matrix
+    blob = bytearray(matrix.to_bytes())
+    index_dtype = matrix.factor_row.dtype
+    # The v1 cache stores a 40-byte header, then weights, rows, and columns.
+    offset = 40 + matrix.nnz * np.dtype(np.float64).itemsize
+    if index_kind == "column":
+        offset += matrix.nnz * index_dtype.itemsize
+    index = np.frombuffer(blob, dtype=index_dtype, count=1, offset=offset)
+    index[0] = matrix.n_dst if index_kind == "row" else matrix.n_src
+
+    path = tmp_path / "invalid-weights.bin"
+    path.write_bytes(blob)
+    with pytest.raises(ValueError, match=rf"COO {index_kind} index"):
+        axis.Regridder(source, target, weights_file=str(path))

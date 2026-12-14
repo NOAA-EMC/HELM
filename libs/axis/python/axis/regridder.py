@@ -433,6 +433,11 @@ class Regridder:
         if arr.ndim < len(dims_source) or int(np.prod(spatial_shape)) != n_spatial:
             raise ValueError(f"Trailing dimensions {spatial_shape} must match source spatial size {n_spatial}")
 
+        # Keep the floating-point result of the original single-field path.
+        single_field = arr.ndim == 1 or arr.shape == self._shape_source
+        if single_field and arr.dtype not in (np.float32, np.float64):
+            arr = arr.astype(np.float64, copy=False)
+
         return _apply_weights_core(
             arr,
             self._weights_matrix,

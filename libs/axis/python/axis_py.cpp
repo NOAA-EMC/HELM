@@ -665,15 +665,16 @@ NB_MODULE(axis_py, m) {
                 grid.set_gaussian_latitude_weights(std::move(view));
             },
             "weights"_a)
+        // Copy the view handles and geometry settings while the GIL excludes setters.
         .def(
-            "to_unstructured", [](const axis::topology::StructuredGrid<Kokkos::HostSpace> &grid) {
+            "to_unstructured", [](axis::topology::StructuredGrid<Kokkos::HostSpace> grid) {
                 nb::gil_scoped_release release;
                 return grid.to_unstructured();
             },
             "Convert structured grid to unstructured mesh using the default reconstruction policy")
         .def(
             "to_unstructured",
-            [](const axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, axis::topology::CornerPolicy policy,
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> grid, axis::topology::CornerPolicy policy,
                axis::topology::LongitudePeriodicity seam) {
                 nb::gil_scoped_release release;
                 return grid.to_unstructured(policy, seam);
@@ -1039,10 +1040,11 @@ NB_MODULE(axis_py, m) {
 
     // ─── Weight generation (Req 12.2) ────────────────────────────────────────
 
+    // Copy mesh metadata before releasing the GIL. Mesh.boundary_model is writable from Python.
     // Simple overload: method enum only
     m.def(
         "generate_weights",
-        [](const HostMesh &src, const HostMesh &dst, axis::solver::InterpolationMethod method) -> HostMatrix {
+        [](HostMesh src, HostMesh dst, axis::solver::InterpolationMethod method) -> HostMatrix {
             ensure_kokkos();
             axis::solver::RegridConfig cfg;
             cfg.method = method;
@@ -1057,7 +1059,7 @@ NB_MODULE(axis_py, m) {
     // Dict-based overload: full RegridConfig (Req 12.2)
     m.def(
         "generate_weights",
-        [](const HostMesh &src, const HostMesh &dst, const nb::dict &config) -> HostMatrix {
+        [](HostMesh src, HostMesh dst, const nb::dict &config) -> HostMatrix {
             ensure_kokkos();
             axis::solver::RegridConfig cfg = parse_regrid_config(config);
             nb::gil_scoped_release release;
@@ -1069,7 +1071,7 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "_generate_local_weight_block",
-        [](const HostMesh &src, const HostMesh &dst, const nb::dict &config) -> HostMatrix {
+        [](HostMesh src, HostMesh dst, const nb::dict &config) -> HostMatrix {
             ensure_kokkos();
             const auto cfg = parse_regrid_config(config);
             nb::gil_scoped_release release;
@@ -1079,7 +1081,7 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "_conservative_tile_bounds",
-        [](const HostMesh &mesh) {
+        [](HostMesh mesh) {
             ensure_kokkos();
             axis::solver::RegridConfig config;
             config.method = axis::solver::InterpolationMethod::Conservative1stOrder;
@@ -1101,7 +1103,7 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "_stencil_query_points",
-        [](const HostMesh &mesh, const nb::dict &config) {
+        [](HostMesh mesh, const nb::dict &config) {
             ensure_kokkos();
             const auto cfg = parse_regrid_config(config);
             const auto n_cells = mesh.n_cells();
@@ -1294,7 +1296,7 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "generate_vector_weights",
-        [](const HostMesh &src, const HostMesh &dst, Input<double, 1> src_alpha,
+        [](HostMesh src, HostMesh dst, Input<double, 1> src_alpha,
            Input<double, 1> dst_alpha, const nb::dict &config) -> std::pair<HostMatrix, HostMatrix> {
             ensure_kokkos();
 

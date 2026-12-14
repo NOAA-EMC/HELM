@@ -55,3 +55,34 @@ def test_tracer_workflow_explicit_partial_coverage():
     np.testing.assert_allclose(result.tracer, 2)
     np.testing.assert_allclose(result.carrier.sum(), 2)
     np.testing.assert_allclose(result.tracer_content.sum(), 4)
+
+
+@pytest.mark.skipif(not hasattr(np.ndarray, "__dlpack__"), reason="NumPy needs DLPack export support")
+@pytest.mark.parametrize("operation", ["apply", "covered_source_integral"])
+def test_vertical_keeps_workspace_export_alive_during_kernel(operation):
+    import weakref
+
+    from axis import axis_py
+
+    backing = np.full((1, 3), np.nan)
+    released_after_write = []
+
+    class Workspace:
+        def __dlpack_device__(self):
+            return backing.__dlpack_device__()
+
+        def __dlpack__(self, **kwargs):
+            exported = backing.view()
+            weakref.finalize(exported, lambda: released_after_write.append(bool(np.isfinite(backing).all())))
+            return exported.__dlpack__(**kwargs)
+
+    src = np.array([[0.0, 1.0, 2.0, 3.0]])
+    dst = np.array([[0.0, 1.5, 3.0]])
+    mask = np.empty((0, 0), dtype=np.int32)
+    operator = axis_py.make_vertical_conservative_operator(src, dst, 1, mask, mask)
+    remap = getattr(operator, operation)
+    field = np.array([[1.0, 2.0, 3.0]])
+    expected = remap(field, method="limited_linear")
+    actual = remap(field, method="limited_linear", workspace=Workspace())
+    np.testing.assert_allclose(actual, expected)
+    assert released_after_write == [True]

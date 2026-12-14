@@ -191,7 +191,7 @@ inline void bind_point_locator(nb::module_ &m) {
     nb::class_<axis::solver::PointLocator>(m, "_PointLocator")
         .def(
             "__init__",
-            [](axis::solver::PointLocator *self, const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> cell_ids,
+            [](axis::solver::PointLocator *self, HostMesh mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> cell_ids,
                double tolerance, std::size_t max_import_bytes, std::size_t max_message_bytes, std::size_t query_batch_size) {
                 ensure_kokkos();
                 auto options = axis::python_detail::point_options(tolerance, max_import_bytes, max_message_bytes, query_batch_size);

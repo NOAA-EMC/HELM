@@ -28,6 +28,7 @@
 #include <axis/solver/linear_reconstruction.hpp>
 #include <axis/types.hpp>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 
 namespace axis::solver {
@@ -197,6 +198,11 @@ class InterpolationMatrix {
 
         const auto n_nz = nnz();
         const auto n_rows = n_dst_;
+        constexpr auto max_index = static_cast<std::size_t>(std::numeric_limits<index_t>::max());
+        if (n_nz > max_index || n_rows > max_index || n_src_ > max_index)
+            throw std::invalid_argument("matrix exceeds CSR index range");
+        if (factor_row_.extent(0) != n_nz || factor_col_.extent(0) != n_nz)
+            throw std::invalid_argument("COO index array lengths must match the weight count");
 
         if (n_nz == 0) {
             // Empty matrix: just allocate zero-sized CSR arrays
@@ -257,8 +263,14 @@ class InterpolationMatrix {
 
         // Count entries per row
         for (std::size_t k = 0; k < n_nz; ++k) {
-            const auto row_idx = h_row.data()[h_perm.data()[k]];
-            h_row_ptr_csr.data()[row_idx + 1]++;
+            const auto original = h_perm(k);
+            const auto row_idx = h_row(original);
+            const auto col_idx = h_col(original);
+            if (row_idx < 0 || static_cast<std::size_t>(row_idx) >= n_rows)
+                throw std::invalid_argument("COO row index is outside the destination extent");
+            if (col_idx < 0 || static_cast<std::size_t>(col_idx) >= n_src_)
+                throw std::invalid_argument("COO column index is outside the source extent");
+            h_row_ptr_csr(static_cast<std::size_t>(row_idx) + 1)++;
         }
 
         // Exclusive prefix sum to get row_ptr
