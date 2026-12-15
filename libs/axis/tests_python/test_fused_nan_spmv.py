@@ -42,7 +42,7 @@ def test_fused_nan_correctness():
     result_t = axis_py.batch_apply(matrix, np.asfortranarray(safe_data.T))
     result = result_t.T
 
-    valid_mask = np.logical_not(mask).astype(np.float32)
+    valid_mask = np.logical_not(mask).astype(np.float64)
     weights_sum_t = axis_py.batch_apply(matrix, np.asfortranarray(valid_mask.T))
     weights_sum = weights_sum_t.T
 

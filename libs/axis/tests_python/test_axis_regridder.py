@@ -415,6 +415,7 @@ def test_regridder_save_and_reuse_weights(sample_grids, tmp_path):
 
     # 1. Instantiate, run, and save weights to a temporary file
     regridder_gen = axis.Regridder(ds_in, ds_out, method="bilinear")
+    assert regridder_gen._weights_matrix.is_csr
     da_out_gen = regridder_gen(da_in)
 
     weights_path = tmp_path / "weights.bin"
@@ -423,6 +424,7 @@ def test_regridder_save_and_reuse_weights(sample_grids, tmp_path):
 
     # 2. Instantiate a brand new regridder using the saved weights file (skips generation)
     regridder_loaded = axis.Regridder(ds_in, ds_out, weights_file=str(weights_path))
+    assert regridder_loaded._weights_matrix.is_csr
     da_out_loaded = regridder_loaded(da_in)
 
     # 3. Assert results are mathematically identical
@@ -439,6 +441,7 @@ def test_regridder_esmf_weights_roundtrip(sample_grids, tmp_path):
     )
 
     regridder_gen = axis.Regridder(ds_in, ds_out, method="bilinear")
+    assert regridder_gen._weights_matrix.is_csr
     da_out_gen = regridder_gen(da_in)
 
     esmf_path = tmp_path / "esmf_weights.nc"
@@ -447,6 +450,7 @@ def test_regridder_esmf_weights_roundtrip(sample_grids, tmp_path):
 
     # Re-load from ESMF weight file
     regridder_loaded = axis.Regridder.from_esmf(str(esmf_path), ds_in, ds_out)
+    assert regridder_loaded._weights_matrix.is_csr
     da_out_loaded = regridder_loaded(da_in)
 
     np.testing.assert_allclose(da_out_loaded.values, da_out_gen.values, rtol=1e-15, atol=1e-15)
@@ -491,3 +495,136 @@ def test_regridder_categorical():
     for var in ds_mapped.data_vars:
         val = ds_mapped[var].values[0, 0]
         assert val == 0.0 or val == 1.0
+
+
+def test_numpy_transform_preserves_float32_and_skipna(sample_grids):
+    source, target = sample_grids
+    regridder = axis.Regridder(source, target, method="bilinear", skipna=True)
+    values = np.full((source.sizes["lat"], source.sizes["lon"]), 3, dtype=np.float32)
+    values[2, 2] = np.nan
+    expected = regridder(xr.DataArray(values, dims=["lat", "lon"], coords=source.coords)).values
+    for array in (values, values.ravel(), values[None, ...]):
+        actual = regridder.transform(array)
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual.reshape(expected.shape), expected)
+    assert np.isfinite(expected).all()
+
+
+def test_single_field_numpy_integer_transform_preserves_fractional_result():
+    source = xr.Dataset(coords={"lon": [0.0, 10.0, 20.0], "lat": [0.0, 10.0, 20.0]})
+    target = xr.Dataset(coords={"lon": [5.0, 15.0], "lat": [5.0, 15.0]})
+    values = np.tile(np.arange(3), (3, 1))
+    regridder = axis.Regridder(source, target, method="bilinear")
+    for array in (values, values.ravel()):
+        result = regridder.transform(array)
+        assert result.dtype == np.float64
+        np.testing.assert_allclose(result, [[0.5, 1.5], [0.5, 1.5]])
+
+
+@pytest.mark.parametrize("index_kind", ["row", "column"])
+def test_weights_file_rejects_out_of_range_indices(sample_grids, tmp_path, index_kind):
+    source, target = sample_grids
+    regridder = axis.Regridder(source, target, method="bilinear")
+    matrix = regridder._weights_matrix
+    blob = bytearray(matrix.to_bytes())
+    index_dtype = matrix.factor_row.dtype
+    # The v1 cache stores a 40-byte header, then weights, rows, and columns.
+    offset = 40 + matrix.nnz * np.dtype(np.float64).itemsize
+    if index_kind == "column":
+        offset += matrix.nnz * index_dtype.itemsize
+    index = np.frombuffer(blob, dtype=index_dtype, count=1, offset=offset)
+    index[0] = matrix.n_dst if index_kind == "row" else matrix.n_src
+
+    path = tmp_path / "invalid-weights.bin"
+    path.write_bytes(blob)
+    with pytest.raises(ValueError, match=rf"COO {index_kind} index"):
+        axis.Regridder(source, target, weights_file=str(path))
+
+
+@pytest.mark.parametrize("grid_format", ["none", "geometry", "dict", "xarray"])
+@pytest.mark.parametrize("skipna", [False, True])
+def test_weights_file_reloads_numpy_input(sample_grids, tmp_path, grid_format, skipna):
+    source, target = sample_grids
+    reference = axis.Regridder(source, target, method="bilinear", skipna=skipna)
+    path = tmp_path / "weights.bin"
+    reference.to_file(str(path))
+
+    grids = (None, None)
+    if grid_format == "geometry":
+        grids = tuple(axis.RectilinearGrid(grid.lon.values, grid.lat.values) for grid in (source, target))
+    elif grid_format == "dict":
+        grids = tuple({"lon": grid.lon.values, "lat": grid.lat.values} for grid in (source, target))
+    elif grid_format == "xarray":
+        grids = source, target
+    loaded = axis.Regridder(*grids, weights_file=str(path), skipna=skipna)
+
+    values = np.arange(reference._weights_matrix.n_src, dtype=np.float32)
+    values[3] = np.nan
+    expected = reference.transform(values)
+    if grid_format != "xarray":
+        expected = expected.ravel()
+        assert loaded._dims_source == loaded._dims_target == ("ncol",)
+        batch = loaded.transform(np.stack((values, values)))
+        np.testing.assert_allclose(batch, np.stack((expected, expected)))
+        labeled = loaded.transform(xr.DataArray(values, dims=("ncol",)))
+        assert labeled.dims == ("ncol",)
+        np.testing.assert_allclose(labeled.values, expected)
+    np.testing.assert_allclose(loaded.transform(values), expected)
+    assert loaded._weights_matrix.is_csr
+    if skipna:
+        np.testing.assert_allclose(loaded._total_weights, reference._total_weights)
+    else:
+        assert loaded._total_weights is None
+
+
+def test_scalar_options_validate_and_accept_nearest_neighbor_alias(sample_grids):
+    source, target = sample_grids
+    values = np.arange(source.sizes["lat"] * source.sizes["lon"], dtype=float)
+    expected = axis.Regridder(source, target, method="nearest")(values)
+    result = axis.Regridder(source, target, method="nearest_neighbor", norm_type="FRACAREA", unmapped="IGNORE")(values)
+    np.testing.assert_array_equal(result, expected)
+
+    with pytest.raises(ValueError, match="norm_type"):
+        axis.Regridder(source, target, norm_type="invalid")
+    with pytest.raises(ValueError, match="unmapped action"):
+        axis.Regridder(source, target, unmapped="invalid")
+
+
+def test_geometry_shapes_use_gaussian_axes_and_multiface_cells():
+    gaussian = axis.GaussianGrid(np.arange(0.0, 360.0, 90.0), np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(3)[0])))
+    values = xr.DataArray(np.ones((3, 4)), dims=("lat", "lon"))
+    regridder = axis.Regridder(gaussian, gaussian, method="nearest")
+    result = regridder(values)
+    assert result.dims == ("lat", "lon")
+    np.testing.assert_array_equal(result.lat, gaussian.lats)
+    np.testing.assert_array_equal(result.lon, gaussian.lons)
+    with pytest.raises(ValueError, match="source grid shape"):
+        regridder(np.ones((4, 3)))
+
+    faces = [
+        {"ni": 1, "nj": 1, "node_coords": np.array([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=float)},
+        {"ni": 1, "nj": 1, "node_coords": np.array([[1, 0], [2, 0], [1, 1], [2, 1]], dtype=float)},
+    ]
+    connections = [{"face_a": 0, "edge_a": "east", "face_b": 1, "edge_b": "west", "reversed": False}]
+    multiface = axis.MultiFaceGrid(faces, connections)
+    regridder = axis.Regridder(multiface, multiface, method="nearest")
+    np.testing.assert_array_equal(regridder(np.array([[1.0, 2.0], [3.0, 4.0]])), [[1.0, 2.0], [3.0, 4.0]])
+
+
+@pytest.mark.parametrize("pre_fitted", [False, True])
+def test_xarray_accessor_forward_keep_attrs(sample_grids, pre_fitted):
+    source, target = sample_grids
+    field = xr.DataArray(
+        np.ones((source.sizes["lat"], source.sizes["lon"])), dims=("lat", "lon"), coords=source.coords, attrs={"units": "K"}
+    )
+    ds = field.to_dataset(name="air_temperature").assign_attrs(title="Example")
+    target_arg = axis.Regridder(source, target) if pre_fitted else target
+    assert field.axis.to(target_arg).attrs == field.attrs
+    assert field.axis.to(target_arg, keep_attrs=False).attrs == {}
+    assert ds.axis.to(target_arg).attrs == ds.attrs
+    result = ds.axis.to(target_arg, keep_attrs=False)
+    assert result.attrs == {}
+    assert result.air_temperature.attrs == {}
+    if pre_fitted:
+        with pytest.raises(TypeError, match="method"):
+            field.axis.to(target_arg, method="nearest")

@@ -52,8 +52,12 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef AXIS_HAVE_NETCDF
@@ -93,14 +97,21 @@ void ensure_kokkos() {
     }
 }
 
-#include "point_locator_bindings.hpp"
-#include "vertical_conservative_bindings.hpp"
+namespace axis::python_exec {
+
+template <typename T>
+void require_aligned(const T *data) {
+    if (reinterpret_cast<std::uintptr_t>(data) % alignof(T) != 0) throw std::invalid_argument("array data must be aligned for its dtype");
+}
+
+}  // namespace axis::python_exec
 
 // ─── Helper: Build a regular lat-lon mesh from numpy arrays ──────────────────
 
 HostMesh make_regular_mesh(std::size_t ni, std::size_t nj, double lon_start, double lat_start, double dlon, double dlat) {
     ensure_kokkos();
 
+    nb::gil_scoped_release release;
     const std::size_t n_centers = ni * nj;
     const std::size_t n_corners = (ni + 1) * (nj + 1);
 
@@ -130,9 +141,13 @@ HostMesh make_regular_mesh(std::size_t ni, std::size_t nj, double lon_start, dou
 
 // ─── Helper: Build a projected mesh (e.g. Lambert Conformal) via PROJ ───────
 
-HostMesh make_projected_mesh(std::size_t ni, std::size_t nj, const std::string &proj_string, nb::ndarray<nb::numpy, double, nb::ndim<1>> center_x,
-                             nb::ndarray<nb::numpy, double, nb::ndim<1>> center_y) {
+HostMesh make_projected_mesh(std::size_t ni, std::size_t nj, const std::string &proj_string,
+                             nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> center_x,
+                             nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> center_y) {
     ensure_kokkos();
+
+    axis::python_exec::require_aligned(center_x.data());
+    axis::python_exec::require_aligned(center_y.data());
 
     axis::ingest::ProjectedParams params;
     params.proj_string = proj_string;
@@ -143,14 +158,16 @@ HostMesh make_projected_mesh(std::size_t ni, std::size_t nj, const std::string &
     buffers.center_x = axis::field_view<const double, 1>(center_x.data(), center_x.shape(0));
     buffers.center_y = axis::field_view<const double, 1>(center_y.data(), center_y.shape(0));
 
+    nb::gil_scoped_release release;
     auto grid = axis::topology::ProjectionBuilder::build<Kokkos::HostSpace>(params, buffers);
     return grid.to_unstructured();
 }
 
 // ─── Helper: Build an unstructured UGRID mesh from arrays ───────────────────
 
-HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>> node_coords, nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>> conn_offsets,
-                         nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>> conn_indices, nb::object cell_mask = nb::none(),
+HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>, nb::device::cpu> node_coords,
+                         nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>, nb::device::cpu> conn_offsets,
+                         nb::ndarray<nb::numpy, axis::index_t, nb::ndim<1>, nb::device::cpu> conn_indices, nb::object cell_mask = nb::none(),
                          axis::topology::CoordinateSystem coordinate_system = axis::topology::CoordinateSystem::SphericalDeg,
                          axis::topology::BoundaryModel boundary_model = axis::topology::BoundaryModel::Unspecified) {
     ensure_kokkos();
@@ -166,19 +183,18 @@ HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>> node_coords
     Kokkos::View<double **, Kokkos::LayoutLeft, Kokkos::HostSpace> packed_coords("python_ugrid_coordinates", node_coords.shape(0),
                                                                                  node_coords.shape(1));
     for (std::size_t i = 0; i < node_coords.shape(0); ++i)
-        for (std::size_t d = 0; d < node_coords.shape(1); ++d)
-            packed_coords(i, d) = node_coords.data()[i * node_coords.stride(0) + d * node_coords.stride(1)];
+        for (std::size_t d = 0; d < node_coords.shape(1); ++d) packed_coords(i, d) = node_coords(i, d);
     std::vector<axis::index_t> packed_offsets(conn_offsets.shape(0)), packed_indices(conn_indices.shape(0));
-    for (std::size_t i = 0; i < packed_offsets.size(); ++i) packed_offsets[i] = conn_offsets.data()[i * conn_offsets.stride(0)];
-    for (std::size_t i = 0; i < packed_indices.size(); ++i) packed_indices[i] = conn_indices.data()[i * conn_indices.stride(0)];
+    for (std::size_t i = 0; i < packed_offsets.size(); ++i) packed_offsets[i] = conn_offsets(i);
+    for (std::size_t i = 0; i < packed_indices.size(); ++i) packed_indices[i] = conn_indices(i);
     desc.buffers.node_coords = axis::field_view<const double, 2>(packed_coords.data(), node_coords.shape(0), node_coords.shape(1));
     desc.buffers.conn_offsets = axis::field_view<const axis::index_t, 1>(packed_offsets.data(), packed_offsets.size());
     desc.buffers.conn_indices = axis::field_view<const axis::index_t, 1>(packed_indices.data(), packed_indices.size());
     std::vector<int> packed_mask;
     if (!cell_mask.is_none()) {
-        auto mask = nb::cast<nb::ndarray<const int, nb::ndim<1>>>(cell_mask);
+        auto mask = nb::cast<nb::ndarray<const int, nb::ndim<1>, nb::device::cpu>>(cell_mask);
         packed_mask.resize(mask.shape(0));
-        for (std::size_t i = 0; i < packed_mask.size(); ++i) packed_mask[i] = mask.data()[i * mask.stride(0)];
+        for (std::size_t i = 0; i < packed_mask.size(); ++i) packed_mask[i] = mask(i);
         desc.buffers.cell_mask = axis::field_view<const int, 1>(packed_mask.data(), packed_mask.size());
     }
 
@@ -195,6 +211,7 @@ HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>> node_coords
         return HostMesh(std::move(packed_coords), std::move(offsets), std::move(indices), coordinate_system, {}, {}, geometry);
     }
 
+    nb::gil_scoped_release release;
     auto mesh = axis::topology::MeshFactory::from_descriptor<Kokkos::HostSpace>(desc);
     auto geometry = mesh.geometry_metadata();
     geometry.boundary_model = boundary_model;
@@ -202,21 +219,22 @@ HostMesh make_ugrid_mesh(nb::ndarray<nb::numpy, double, nb::ndim<2>> node_coords
     return mesh;
 }
 
-HostMesh make_reduced_gaussian_mesh(nb::ndarray<const double, nb::ndim<1>> latitude_bounds, nb::list longitude_bounds_by_row, bool periodic,
-                                    double period, bool increasing, bool conforming) {
+HostMesh make_reduced_gaussian_mesh(nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> latitude_bounds, nb::list longitude_bounds_by_row,
+                                    bool periodic, double period, bool increasing, bool conforming) {
     ensure_kokkos();
     std::vector<double> latitudes(latitude_bounds.shape(0));
-    for (std::size_t j = 0; j < latitude_bounds.shape(0); ++j) latitudes[j] = latitude_bounds.data()[j * latitude_bounds.stride(0)];
+    for (std::size_t j = 0; j < latitude_bounds.shape(0); ++j) latitudes[j] = latitude_bounds(j);
     std::vector<axis::topology::ReducedGaussianRow> rows;
     rows.reserve(nb::len(longitude_bounds_by_row));
     for (nb::handle item : longitude_bounds_by_row) {
-        auto bounds = nb::cast<nb::ndarray<const double, nb::ndim<1>>>(item);
+        auto bounds = nb::cast<nb::ndarray<const double, nb::ndim<1>, nb::device::cpu>>(item);
         std::vector<double> row(bounds.shape(0));
-        for (std::size_t i = 0; i < bounds.shape(0); ++i) row[i] = bounds.data()[i * bounds.stride(0)];
+        for (std::size_t i = 0; i < bounds.shape(0); ++i) row[i] = bounds(i);
         rows.push_back({std::move(row)});
     }
     axis::topology::ReducedGaussianGrid grid(std::move(latitudes), std::move(rows), axis::topology::CoordinateSystem::SphericalDeg,
                                              axis::topology::LongitudePeriodicity{periodic, period, increasing});
+    nb::gil_scoped_release release;
     return grid.to_unstructured<Kokkos::HostSpace>(conforming);
 }
 
@@ -238,7 +256,7 @@ HostMesh make_multiface_mesh(nb::list face_specs, nb::list connection_specs, axi
         nb::dict spec = nb::cast<nb::dict>(item);
         const auto ni = nb::cast<std::size_t>(spec["ni"]);
         const auto nj = nb::cast<std::size_t>(spec["nj"]);
-        auto coords = nb::cast<nb::ndarray<const double, nb::ndim<2>>>(spec["node_coords"]);
+        auto coords = nb::cast<nb::ndarray<const double, nb::ndim<2>, nb::device::cpu>>(spec["node_coords"]);
         if (ni == std::numeric_limits<std::size_t>::max() || nj == std::numeric_limits<std::size_t>::max() ||
             ni + 1 > std::numeric_limits<std::size_t>::max() / (nj + 1)) {
             throw std::overflow_error("make_multiface_mesh: face node count overflows size_t");
@@ -254,7 +272,7 @@ HostMesh make_multiface_mesh(nb::list face_specs, nb::list connection_specs, axi
         face.node_coords = Kokkos::View<double **, Kokkos::LayoutLeft, Kokkos::HostSpace>("python_face_coords", expected_nodes, coords.shape(1));
         for (std::size_t node = 0; node < expected_nodes; ++node) {
             for (std::size_t d = 0; d < coords.shape(1); ++d) {
-                face.node_coords(node, d) = coords.data()[node * coords.stride(0) + d * coords.stride(1)];
+                face.node_coords(node, d) = coords(node, d);
             }
         }
         faces.push_back(std::move(face));
@@ -281,6 +299,7 @@ HostMesh make_multiface_mesh(nb::list face_specs, nb::list connection_specs, axi
         equivalences.push_back(std::move(group));
     }
 
+    nb::gil_scoped_release release;
     axis::topology::MultiFaceGrid<Kokkos::HostSpace> grid(std::move(faces), std::move(connections), coordinate_system, std::move(equivalences));
     return grid.to_unstructured();
 }
@@ -288,6 +307,13 @@ HostMesh make_multiface_mesh(nb::list face_specs, nb::list connection_specs, axi
 // ─── Helper: Parse RegridConfig from Python dict ─────────────────────────────
 
 axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
+    for (auto [key_obj, value] : config) {
+        if (!nb::isinstance<nb::str>(key_obj)) throw std::invalid_argument("RegridConfig dictionary keys must be strings");
+        const auto key = nb::cast<std::string>(key_obj);
+        if (key != "method" && key != "norm_type" && key != "unmapped" && key != "line_type" && key != "extrap_method" && key != "use_limiter")
+            throw std::invalid_argument("Unknown RegridConfig key: '" + key + "'");
+    }
+
     axis::solver::RegridConfig cfg;
 
     if (config.contains("method")) {
@@ -299,7 +325,7 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
             std::string m = nb::cast<std::string>(method_obj);
             if (m == "bilinear" || m == "Bilinear")
                 cfg.method = axis::solver::InterpolationMethod::Bilinear;
-            else if (m == "nearest_neighbor" || m == "NearestNeighbor")
+            else if (m == "nearest" || m == "nearest_neighbor" || m == "NearestNeighbor")
                 cfg.method = axis::solver::InterpolationMethod::NearestNeighbor;
             else if (m == "bicubic" || m == "Bicubic")
                 cfg.method = axis::solver::InterpolationMethod::Bicubic;
@@ -311,6 +337,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.method = axis::solver::InterpolationMethod::Conservative2ndOrder;
             else
                 throw std::invalid_argument("Unknown method: " + m);
+        } else {
+            throw std::invalid_argument("method must be an enum or string");
         }
     }
 
@@ -326,6 +354,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.norm_type = axis::solver::NormType::FracArea;
             else
                 throw std::invalid_argument("Unknown norm_type: " + s);
+        } else {
+            throw std::invalid_argument("norm_type must be an enum or string");
         }
     }
 
@@ -341,6 +371,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.unmapped = axis::solver::UnmappedAction::Ignore;
             else
                 throw std::invalid_argument("Unknown unmapped action: " + s);
+        } else {
+            throw std::invalid_argument("unmapped must be an enum or string");
         }
     }
 
@@ -356,6 +388,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.line_type = axis::solver::LineType::GreatCircle;
             else
                 throw std::invalid_argument("Unknown line_type: " + s);
+        } else {
+            throw std::invalid_argument("line_type must be an enum or string");
         }
     }
 
@@ -389,7 +423,144 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
 
 // ─── Module definition ───────────────────────────────────────────────────────
 
+namespace axis::python_exec {
+
+template <typename T, std::size_t Rank>
+using Input = nb::ndarray<nb::numpy, const T, nb::ndim<Rank>, nb::device::cpu>;
+
+template <typename T>
+const T *contiguous_ptr_or_pack(Input<T, 1> arr, std::vector<T> &scratch) {
+    require_aligned(arr.data());
+    const std::size_t n = arr.shape(0);
+    if (n <= 1 || arr.stride(0) == 1) return arr.data();
+    scratch.resize(n);
+    for (std::size_t i = 0; i < n; ++i) scratch[i] = arr(i);
+    return scratch.data();
+}
+
+inline std::size_t elements(std::size_t rows, std::size_t cols) {
+    if (cols && rows > std::numeric_limits<std::size_t>::max() / cols) throw std::invalid_argument("array shape exceeds addressable size");
+    return rows * cols;
+}
+
+template <typename T>
+auto owned_array(std::unique_ptr<T[]> data, std::initializer_list<std::size_t> shape, bool fortran = false) {
+    auto *ptr = data.get();
+    nb::capsule owner(ptr, [](void *p) noexcept { delete[] static_cast<T *>(p); });
+    data.release();
+    const std::int64_t strides[] = {1, static_cast<std::int64_t>(*shape.begin())};
+    return nb::ndarray<nb::numpy, T>(ptr, shape.size(), shape.begin(), owner, fortran ? strides : nullptr);
+}
+
+template <typename T>
+auto apply_1d(HostMatrix &matrix, Input<T, 1> src) {
+    ensure_kokkos();
+    const auto n_src = matrix.n_src();
+    const auto n_dst = matrix.n_dst();
+    if (src.shape(0) != n_src) throw std::invalid_argument("src size must match matrix.n_src");
+    require_aligned(src.data());
+    matrix.to_csr();
+    auto dst = std::make_unique<T[]>(n_dst);
+
+    {
+        nb::gil_scoped_release release;
+        const auto apply = [&](const double *x, double *y) {
+            solver::apply<Kokkos::HostSpace>(matrix, field_view<const double, 1>(x, n_src), field_view<double, 1>(y, n_dst));
+        };
+        if constexpr (std::is_same_v<T, double>) {
+            std::vector<double> packed;
+            apply(contiguous_ptr_or_pack<double>(src, packed), dst.get());
+        } else {
+            std::vector<double> x(n_src), y(n_dst);
+            for (std::size_t i = 0; i < n_src; ++i) x[i] = src(i);
+            apply(x.data(), y.data());
+            std::copy(y.begin(), y.end(), dst.get());
+        }
+    }
+    return owned_array(std::move(dst), {n_dst});
+}
+
+template <typename Layout>
+void run_batch(const HostMatrix &matrix, const double *src, double *dst, const Layout &src_layout, const Layout &dst_layout, bool nan_aware,
+               double na_thres) {
+    using Src = Kokkos::View<const double **, Layout, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
+    using Dst = Kokkos::View<double **, Layout, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
+    if (nan_aware)
+        solver::nan_batch_apply<Kokkos::HostSpace, Layout>(matrix, Src(src, src_layout), Dst(dst, dst_layout), na_thres);
+    else
+        solver::batch_apply<Kokkos::HostSpace, Layout>(matrix, Src(src, src_layout), Dst(dst, dst_layout));
+}
+
+template <typename T>
+auto apply_2d(HostMatrix &matrix, Input<T, 2> src, bool nan_aware, double na_thres = 1.0) {
+    ensure_kokkos();
+    const auto n_src = matrix.n_src();
+    const auto n_dst = matrix.n_dst();
+    const auto n_vars = src.shape(1);
+    if (src.shape(0) != n_src) throw std::invalid_argument("src shape[0] must match matrix.n_src");
+    require_aligned(src.data());
+
+    const auto s0 = src.stride(0);
+    const auto s1 = src.stride(1);
+    const bool left = (n_src <= 1 || s0 == 1) && (n_vars <= 1 || std::cmp_equal(s1, n_src));
+    const bool right = (n_src <= 1 || std::cmp_equal(s0, n_vars)) && (n_vars <= 1 || s1 == 1);
+    const bool fortran = left || (std::is_same_v<T, float> && !right);
+    matrix.to_csr();
+    if (nan_aware && matrix.has_linear_reconstruction())
+        throw std::invalid_argument("NaN-aware linear reconstruction is not supported; use finite cell averages");
+    const auto count = elements(n_dst, n_vars);
+    auto dst = std::make_unique<T[]>(count);
+
+    if (n_vars && n_dst) {
+        nb::gil_scoped_release release;
+        if constexpr (std::is_same_v<T, float>) {
+            std::vector<double> x(elements(n_src, n_vars)), y(count);
+            if (fortran) {
+                for (std::size_t v = 0; v < n_vars; ++v)
+                    for (std::size_t i = 0; i < n_src; ++i) x[i + v * n_src] = src(i, v);
+                run_batch(matrix, x.data(), y.data(), Kokkos::LayoutLeft(n_src, n_vars), Kokkos::LayoutLeft(n_dst, n_vars), nan_aware, na_thres);
+            } else {
+                for (std::size_t i = 0; i < n_src; ++i)
+                    for (std::size_t v = 0; v < n_vars; ++v) x[i * n_vars + v] = src(i, v);
+                run_batch(matrix, x.data(), y.data(), Kokkos::LayoutRight(n_src, n_vars), Kokkos::LayoutRight(n_dst, n_vars), nan_aware, na_thres);
+            }
+            std::copy(y.begin(), y.end(), dst.get());
+        } else if (left) {
+            run_batch(matrix, src.data(), dst.get(), Kokkos::LayoutLeft(n_src, n_vars), Kokkos::LayoutLeft(n_dst, n_vars), nan_aware, na_thres);
+        } else if (right) {
+            run_batch(matrix, src.data(), dst.get(), Kokkos::LayoutRight(n_src, n_vars), Kokkos::LayoutRight(n_dst, n_vars), nan_aware, na_thres);
+        } else if (s0 > 0 && s1 > 0) {
+            elements(n_src, s0);
+            elements(n_vars, s1);
+            run_batch(matrix, src.data(), dst.get(), Kokkos::LayoutStride(n_src, s0, n_vars, s1), Kokkos::LayoutStride(n_dst, n_vars, n_vars, 1),
+                      nan_aware, na_thres);
+        } else {
+            // Kokkos layouts use unsigned strides. Pack reversed and broadcast views.
+            std::vector<double> packed(elements(n_src, n_vars));
+            for (std::size_t i = 0; i < n_src; ++i)
+                for (std::size_t v = 0; v < n_vars; ++v) packed[i * n_vars + v] = src(i, v);
+            run_batch(matrix, packed.data(), dst.get(), Kokkos::LayoutRight(n_src, n_vars), Kokkos::LayoutRight(n_dst, n_vars), nan_aware, na_thres);
+        }
+    }
+    return owned_array(std::move(dst), {n_dst, n_vars}, fortran);
+}
+
+template <typename T>
+void bind_apply(nb::module_ &m) {
+    m.def("apply_weights", &apply_1d<T>, "matrix"_a, "src"_a);
+    m.def("batch_apply", [](HostMatrix &matrix, Input<T, 2> src) { return apply_2d(matrix, src, false); }, "matrix"_a, "src"_a);
+    m.def(
+        "nan_batch_apply", [](HostMatrix &matrix, Input<T, 2> src, double na_thres) { return apply_2d(matrix, src, true, na_thres); }, "matrix"_a,
+        "src"_a, "na_thres"_a);
+}
+
+}  // namespace axis::python_exec
+
+#include "point_locator_bindings.hpp"
+#include "vertical_conservative_bindings.hpp"
+
 NB_MODULE(axis_py, m) {
+    using namespace axis::python_exec;
     m.doc() = "AXIS Python bindings — spatial interpolation for Earth-system fields";
 
     // ─── Build capability flags ──────────────────────────────────────────────
@@ -467,7 +638,37 @@ NB_MODULE(axis_py, m) {
                 auto geometry = mesh.geometry_metadata();
                 geometry.boundary_model = model;
                 mesh.set_geometry_metadata(geometry);
-            });
+            })
+        .def_prop_ro(
+            "cell_mask",
+            [](const HostMesh &mesh) {
+                // Keep the previous allocation alive even if the mesh mask is replaced.
+                using Mask = Kokkos::View<int *, Kokkos::HostSpace>;
+                auto view = std::make_unique<Mask>(mesh.cell_mask_view());
+                static const int empty = 0;
+                const auto *data = view->extent(0) ? view->data() : &empty;
+                const std::size_t shape[] = {view->extent(0)};
+                nb::capsule owner(view.get(), [](void *p) noexcept { delete static_cast<Mask *>(p); });
+                view.release();
+                return nb::ndarray<nb::numpy, const int>(data, 1, shape, owner);
+            },
+            nb::rv_policy::move)
+        .def(
+            "set_cell_mask",
+            [](HostMesh &mesh, nb::object mask_obj) {
+                if (mask_obj.is_none()) {
+                    mesh.set_cell_mask({});
+                    return;
+                }
+                auto mask = nb::cast<Input<int, 1>>(mask_obj);
+                const auto size = mask.shape(0);
+                if (size && size != mesh.n_cells()) throw std::invalid_argument("Mesh.set_cell_mask: mask length must match mesh.n_cells");
+                require_aligned(mask.data());
+                Kokkos::View<int *, Kokkos::HostSpace> view("python_cell_mask", size);
+                for (std::size_t i = 0; i < size; ++i) view(i) = mask(i);
+                mesh.set_cell_mask(std::move(view));
+            },
+            "mask"_a = nb::none(), "Attach or clear a per-cell participation mask");
 
     bind_point_locator(m);
 
@@ -475,55 +676,64 @@ NB_MODULE(axis_py, m) {
     nb::class_<axis::topology::StructuredGrid<Kokkos::HostSpace>>(m, "StructuredGrid")
         .def(
             "__init__",
-            [](axis::topology::StructuredGrid<Kokkos::HostSpace> *grid, std::size_t ni, std::size_t nj, nb::ndarray<const double, nb::ndim<1>> cx,
-               nb::ndarray<const double, nb::ndim<1>> cy, axis::topology::CoordinateSystem coordinate_system) {
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> *grid, std::size_t ni, std::size_t nj,
+               nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cx, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cy,
+               axis::topology::CoordinateSystem coordinate_system) {
                 ensure_kokkos();
 
                 Kokkos::View<double *, Kokkos::HostSpace> cx_v("structured_grid_cx", cx.shape(0));
                 Kokkos::View<double *, Kokkos::HostSpace> cy_v("structured_grid_cy", cy.shape(0));
-                for (std::size_t i = 0; i < cx.shape(0); ++i) cx_v(i) = cx.data()[i * cx.stride(0)];
-                for (std::size_t i = 0; i < cy.shape(0); ++i) cy_v(i) = cy.data()[i * cy.stride(0)];
+                for (std::size_t i = 0; i < cx.shape(0); ++i) cx_v(i) = cx(i);
+                for (std::size_t i = 0; i < cy.shape(0); ++i) cy_v(i) = cy(i);
 
                 new (grid) axis::topology::StructuredGrid<Kokkos::HostSpace>(ni, nj, std::move(cx_v), std::move(cy_v), coordinate_system);
             },
             "ni"_a, "nj"_a, "cx"_a, "cy"_a, "coordinate_system"_a = axis::topology::CoordinateSystem::SphericalDeg)
         .def(
             "set_corners",
-            [](axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, nb::ndarray<const double, nb::ndim<1>> crx,
-               nb::ndarray<const double, nb::ndim<1>> cry) {
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> crx,
+               nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> cry) {
                 Kokkos::View<double *, Kokkos::HostSpace> crx_v("structured_grid_corner_lon", crx.shape(0));
                 Kokkos::View<double *, Kokkos::HostSpace> cry_v("structured_grid_corner_lat", cry.shape(0));
-                for (std::size_t i = 0; i < crx.shape(0); ++i) crx_v(i) = crx.data()[i * crx.stride(0)];
-                for (std::size_t i = 0; i < cry.shape(0); ++i) cry_v(i) = cry.data()[i * cry.stride(0)];
+                for (std::size_t i = 0; i < crx.shape(0); ++i) crx_v(i) = crx(i);
+                for (std::size_t i = 0; i < cry.shape(0); ++i) cry_v(i) = cry(i);
                 grid.set_corners(std::move(crx_v), std::move(cry_v));
             },
             "crx"_a, "cry"_a)
         .def(
             "set_rectilinear_bounds",
-            [](axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, nb::ndarray<const double, nb::ndim<1>> lon_bounds,
-               nb::ndarray<const double, nb::ndim<1>> lat_bounds) {
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> lon_bounds,
+               nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> lat_bounds) {
                 Kokkos::View<double *, Kokkos::HostSpace> lon("structured_lon_bounds", lon_bounds.shape(0));
                 Kokkos::View<double *, Kokkos::HostSpace> lat("structured_lat_bounds", lat_bounds.shape(0));
-                for (std::size_t i = 0; i < lon_bounds.shape(0); ++i) lon(i) = lon_bounds.data()[i * lon_bounds.stride(0)];
-                for (std::size_t i = 0; i < lat_bounds.shape(0); ++i) lat(i) = lat_bounds.data()[i * lat_bounds.stride(0)];
+                for (std::size_t i = 0; i < lon_bounds.shape(0); ++i) lon(i) = lon_bounds(i);
+                for (std::size_t i = 0; i < lat_bounds.shape(0); ++i) lat(i) = lat_bounds(i);
                 grid.set_rectilinear_bounds(std::move(lon), std::move(lat));
             },
             "longitude_bounds"_a, "latitude_bounds"_a)
         .def(
             "set_gaussian_latitude_weights",
-            [](axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, nb::ndarray<const double, nb::ndim<1>> weights) {
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> weights) {
                 Kokkos::View<double *, Kokkos::HostSpace> view("gaussian_latitude_weights", weights.shape(0));
-                for (std::size_t i = 0; i < weights.shape(0); ++i) view(i) = weights.data()[i * weights.stride(0)];
+                for (std::size_t i = 0; i < weights.shape(0); ++i) view(i) = weights(i);
                 grid.set_gaussian_latitude_weights(std::move(view));
             },
             "weights"_a)
+        // Copy the view handles and geometry settings while the GIL excludes setters.
         .def(
-            "to_unstructured", [](const axis::topology::StructuredGrid<Kokkos::HostSpace> &grid) { return grid.to_unstructured(); },
+            "to_unstructured",
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> grid) {
+                nb::gil_scoped_release release;
+                return grid.to_unstructured();
+            },
             "Convert structured grid to unstructured mesh using the default reconstruction policy")
         .def(
             "to_unstructured",
-            [](const axis::topology::StructuredGrid<Kokkos::HostSpace> &grid, axis::topology::CornerPolicy policy,
-               axis::topology::LongitudePeriodicity seam) { return grid.to_unstructured(policy, seam); },
+            [](axis::topology::StructuredGrid<Kokkos::HostSpace> grid, axis::topology::CornerPolicy policy,
+               axis::topology::LongitudePeriodicity seam) {
+                nb::gil_scoped_release release;
+                return grid.to_unstructured(policy, seam);
+            },
             "policy"_a, "seam"_a = axis::topology::LongitudePeriodicity{});
 
     m.def("make_reduced_gaussian_mesh", &make_reduced_gaussian_mesh, "latitude_bounds"_a, "longitude_bounds_by_row"_a, "periodic"_a = true,
@@ -624,6 +834,7 @@ NB_MODULE(axis_py, m) {
                 ensure_kokkos();
                 const auto *ptr = reinterpret_cast<const void *>(data.c_str());
                 const std::size_t size = data.size();
+                nb::gil_scoped_release release;
                 return axis::solver::WeightCache::deserialize<Kokkos::HostSpace>(ptr, size);
             },
             "data"_a, "Deserialize a binary blob (WeightCache format) into a Matrix");
@@ -645,8 +856,9 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "triangulate_poly_cells",
-        [](nb::ndarray<const double, nb::ndim<2>> node_coords, nb::ndarray<const axis::index_t, nb::ndim<2>> conn_raw,
-           nb::ndarray<const axis::index_t, nb::ndim<1>> n_edges) -> nb::dict {
+        [](nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> node_coords,
+           nb::ndarray<const axis::index_t, nb::ndim<2>, nb::device::cpu> conn_raw,
+           nb::ndarray<const axis::index_t, nb::ndim<1>, nb::device::cpu> n_edges) -> nb::dict {
             ensure_kokkos();
 
             const std::size_t n_cells = conn_raw.shape(0);
@@ -703,94 +915,82 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "parse_scrip_bounds",
-        [](nb::ndarray<const double, nb::ndim<2>> lat_bnds, nb::ndarray<const double, nb::ndim<2>> lon_bnds) -> nb::dict {
+        [](nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> lat_bnds,
+           nb::ndarray<const double, nb::ndim<2>, nb::device::cpu> lon_bnds) -> nb::dict {
             ensure_kokkos();
 
             const std::size_t n_cells = lat_bnds.shape(0);
             const std::size_t nv = lat_bnds.shape(1);
+            if (n_cells && nv < 3) throw std::invalid_argument("parse_scrip_bounds requires at least three corners");
 
             if (lon_bnds.shape(0) != n_cells || lon_bnds.shape(1) != nv) {
                 throw std::invalid_argument("parse_scrip_bounds: lon_bnds shape must match lat_bnds shape");
             }
-            std::vector<double> node_lons;
-            std::vector<double> node_lats;
-            std::vector<axis::index_t> conn_offsets;
-            std::vector<axis::index_t> conn_indices;
+            require_aligned(lat_bnds.data());
+            require_aligned(lon_bnds.data());
+            struct SphericalKey {
+                std::int64_t x, y, z;
+                bool operator==(const SphericalKey &) const = default;
+            };
+            struct SphericalHash {
+                std::size_t operator()(const SphericalKey &k) const noexcept {
+                    std::uint64_t h = static_cast<std::uint64_t>(k.x) * 0x9e3779b97f4a7c15ULL;
+                    h ^= static_cast<std::uint64_t>(k.y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    h ^= static_cast<std::uint64_t>(k.z) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    return static_cast<std::size_t>(h);
+                }
+            };
 
-            conn_offsets.push_back(0);
-            axis::index_t node_counter = 0;
+            std::vector<double> node_lons, node_lats;
+            std::vector<axis::index_t> conn_offsets{0}, conn_indices;
+            {
+                nb::gil_scoped_release release;
+                constexpr double deg_to_rad = std::numbers::pi / 180.0;
+                constexpr double scale = 1e11;
+                std::unordered_map<SphericalKey, axis::index_t, SphericalHash> nodes;
+                nodes.reserve(elements(n_cells, 2));
+                conn_offsets.reserve(n_cells + 1);
+                conn_indices.reserve(elements(n_cells, nv));
 
-            for (std::size_t idx = 0; idx < n_cells; ++idx) {
-                // Filter out repeated padded corners
-                std::vector<std::pair<double, double>> cell_vertices;
-                for (std::size_t v = 0; v < nv; ++v) {
-                    double lat_val = lat_bnds(idx, v);
-                    double lon_val = lon_bnds(idx, v);
-
-                    // Skip repeated padded corners (standard CDO SCRIP padding)
-                    if (v > 0 && lat_val == lat_bnds(idx, v - 1) && lon_val == lon_bnds(idx, v - 1)) {
-                        continue;
+                for (std::size_t cell = 0; cell < n_cells; ++cell) {
+                    const auto begin = conn_indices.size();
+                    for (std::size_t v = 0; v < nv; ++v) {
+                        const double lat = lat_bnds(cell, v);
+                        const double raw_lon = lon_bnds(cell, v);
+                        if (!std::isfinite(lat) || !std::isfinite(raw_lon) || std::abs(lat) > 90.0)
+                            throw std::invalid_argument("parse_scrip_bounds: expected finite longitudes and latitudes in [-90, 90]");
+                        double lon = std::fmod(raw_lon, 360.0);
+                        if (lon < 0.0) lon += 360.0;
+                        if (lon >= 360.0) lon = 0.0;
+                        const double lat_rad = lat * deg_to_rad;
+                        const double lon_rad = lon * deg_to_rad;
+                        const double cos_lat = std::abs(lat) == 90.0 ? 0.0 : std::cos(lat_rad);
+                        const SphericalKey key{std::llround(scale * cos_lat * std::cos(lon_rad)), std::llround(scale * cos_lat * std::sin(lon_rad)),
+                                               std::llround(scale * std::sin(lat_rad))};
+                        auto [it, inserted] = nodes.try_emplace(key, static_cast<axis::index_t>(node_lons.size()));
+                        if (inserted) {
+                            node_lons.push_back(lon);
+                            node_lats.push_back(lat);
+                        }
+                        if (conn_indices.size() == begin || conn_indices.back() != it->second) conn_indices.push_back(it->second);
                     }
-                    cell_vertices.push_back({lon_val, lat_val});
+                    if (conn_indices.size() > begin + 1 && conn_indices.back() == conn_indices[begin]) conn_indices.pop_back();
+                    if (conn_indices.size() - begin < 3)
+                        throw std::invalid_argument("parse_scrip_bounds: a cell has fewer than three vertices after welding");
+                    conn_offsets.push_back(static_cast<axis::index_t>(conn_indices.size()));
                 }
-
-                std::size_t n_vertices = cell_vertices.size();
-                if (n_vertices < 3) {
-                    // Fallback: if too many repeated, just use the first 3
-                    cell_vertices = {
-                        {lon_bnds(idx, 0), lat_bnds(idx, 0)}, {lon_bnds(idx, 1), lat_bnds(idx, 1)}, {lon_bnds(idx, 2), lat_bnds(idx, 2)}};
-                    n_vertices = 3;
-                }
-
-                for (const auto &p : cell_vertices) {
-                    // Wrap longitudes to [0, 360]
-                    double wrapped_lon = std::fmod(p.first, 360.0);
-                    if (wrapped_lon < 0.0) {
-                        wrapped_lon += 360.0;
-                    }
-                    node_lons.push_back(wrapped_lon);
-                    node_lats.push_back(p.second);
-                    conn_indices.push_back(node_counter);
-                    node_counter++;
-                }
-
-                conn_offsets.push_back(conn_indices.size());
             }
-
-            nb::dict res;
-
-            // Return offsets, indices, lons, and lats as numpy arrays
-            auto off_uniq = std::make_unique<axis::index_t[]>(conn_offsets.size());
-            std::copy(conn_offsets.begin(), conn_offsets.end(), off_uniq.get());
-            auto ind_uniq = std::make_unique<axis::index_t[]>(conn_indices.size());
-            std::copy(conn_indices.begin(), conn_indices.end(), ind_uniq.get());
-            auto lon_uniq = std::make_unique<double[]>(node_lons.size());
-            std::copy(node_lons.begin(), node_lons.end(), lon_uniq.get());
-            auto lat_uniq = std::make_unique<double[]>(node_lats.size());
-            std::copy(node_lats.begin(), node_lats.end(), lat_uniq.get());
-
-            axis::index_t *raw_off = off_uniq.release();
-            nb::capsule owner_off(raw_off, [](void *p) noexcept { delete[] static_cast<axis::index_t *>(p); });
-            std::size_t shape_off[1] = {conn_offsets.size()};
-
-            axis::index_t *raw_ind = ind_uniq.release();
-            nb::capsule owner_ind(raw_ind, [](void *p) noexcept { delete[] static_cast<axis::index_t *>(p); });
-            std::size_t shape_ind[1] = {conn_indices.size()};
-
-            double *raw_lon = lon_uniq.release();
-            nb::capsule owner_lon(raw_lon, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape_lon[1] = {node_lons.size()};
-
-            double *raw_lat = lat_uniq.release();
-            nb::capsule owner_lat(raw_lat, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape_lat[1] = {node_lats.size()};
-
-            res["node_lon"] = nb::ndarray<nb::numpy, double>(raw_lon, 1, shape_lon, std::move(owner_lon));
-            res["node_lat"] = nb::ndarray<nb::numpy, double>(raw_lat, 1, shape_lat, std::move(owner_lat));
-            res["conn_offsets"] = nb::ndarray<nb::numpy, axis::index_t>(raw_off, 1, shape_off, std::move(owner_off));
-            res["conn_indices"] = nb::ndarray<nb::numpy, axis::index_t>(raw_ind, 1, shape_ind, std::move(owner_ind));
-
-            return res;
+            auto to_array = []<typename T>(const std::vector<T> &values) {
+                auto buffer = std::make_unique_for_overwrite<T[]>(values.size());
+                std::copy(values.begin(), values.end(), buffer.get());
+                return owned_array(std::move(buffer), {values.size()});
+            };
+            nb::dict result;
+            result["node_lon"] = to_array(node_lons);
+            result["node_lat"] = to_array(node_lats);
+            result["conn_offsets"] = to_array(conn_offsets);
+            result["conn_indices"] = to_array(conn_indices);
+            return result;
         },
         "lat_bnds"_a, "lon_bnds"_a, "Parse SCRIP-style cell bounds to unstructured nodes and connectivity in C++");
 
@@ -817,14 +1017,17 @@ NB_MODULE(axis_py, m) {
             if (config.contains("gaussian_n")) rules.gaussian_n = nb::cast<axis::index_t>(config["gaussian_n"]);
             if (config.contains("proj_string")) rules.proj_string = nb::cast<std::string>(config["proj_string"]);
 
+            nb::gil_scoped_release release;
             return axis::topology::RuleGenerator::generate<Kokkos::HostSpace>(rules);
         },
         "config"_a, "Generate an UnstructuredMesh using abstract mathematical rules");
 
     m.def(
         "reconstruct_gradient",
-        [](nb::ndarray<const double, nb::ndim<1>> cell_values, nb::ndarray<const double, nb::ndim<2>> centroids,
-           nb::ndarray<const axis::index_t, nb::ndim<1>> adj_offsets, nb::ndarray<const axis::index_t, nb::ndim<1>> adj_indices,
+        [](nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> cell_values,
+           nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> centroids,
+           nb::ndarray<const axis::index_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> adj_offsets,
+           nb::ndarray<const axis::index_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> adj_indices,
            bool use_limiter) -> nb::ndarray<nb::numpy, double> {
             ensure_kokkos();
 
@@ -836,7 +1039,19 @@ NB_MODULE(axis_py, m) {
                 throw std::invalid_argument("adj_offsets shape must be (n_cells + 1)");
             }
 
-            auto out_grad_uniq = std::make_unique<double[]>(n_cells * 3);
+            require_aligned(cell_values.data());
+            require_aligned(centroids.data());
+            require_aligned(adj_offsets.data());
+            require_aligned(adj_indices.data());
+            if (adj_offsets(0) != 0 || !std::cmp_equal(adj_offsets(n_cells), adj_indices.shape(0)))
+                throw std::invalid_argument("adj_offsets must span all adjacency indices");
+            for (std::size_t i = 0; i < n_cells; ++i)
+                if (adj_offsets(i) > adj_offsets(i + 1)) throw std::invalid_argument("adj_offsets must be nondecreasing");
+            for (std::size_t i = 0; i < adj_indices.shape(0); ++i)
+                if (!std::cmp_less(adj_indices(i), n_cells) || adj_indices(i) < 0)
+                    throw std::invalid_argument("adj_indices must reference existing cells");
+
+            auto out_grad_uniq = std::make_unique<double[]>(elements(n_cells, 3));
             double *out_ptr = out_grad_uniq.get();
 
             Kokkos::View<const double *, Kokkos::HostSpace> val_view(cell_values.data(), n_cells);
@@ -845,7 +1060,10 @@ NB_MODULE(axis_py, m) {
             Kokkos::View<const axis::index_t *, Kokkos::HostSpace> ind_view(adj_indices.data(), adj_indices.shape(0));
             Kokkos::View<double *[3], Kokkos::HostSpace> grad_view(out_ptr, n_cells);
 
-            axis::solver::GradientReconstructor<Kokkos::HostSpace>::compute(val_view, cent_view, off_view, ind_view, grad_view, use_limiter);
+            {
+                nb::gil_scoped_release release;
+                axis::solver::GradientReconstructor<Kokkos::HostSpace>::compute(val_view, cent_view, off_view, ind_view, grad_view, use_limiter);
+            }
 
             double *raw_ptr = out_grad_uniq.release();
             nb::capsule owner(raw_ptr, [](void *p) noexcept { delete[] static_cast<double *>(p); });
@@ -860,49 +1078,60 @@ NB_MODULE(axis_py, m) {
         "make_named_mesh",
         [](const std::string &name) -> HostMesh {
             ensure_kokkos();
+            nb::gil_scoped_release release;
             return axis::topology::NamedGridRegistry::generate<Kokkos::HostSpace>(name);
         },
         "name"_a, "Generate a named grid (e.g., 'O32', 'F64')");
 
     // ─── Weight generation (Req 12.2) ────────────────────────────────────────
 
+    // Copy mesh metadata before releasing the GIL. Mesh.boundary_model is writable from Python.
     // Simple overload: method enum only
     m.def(
         "generate_weights",
-        [](const HostMesh &src, const HostMesh &dst, axis::solver::InterpolationMethod method) -> HostMatrix {
+        [](HostMesh src, HostMesh dst, axis::solver::InterpolationMethod method) -> HostMatrix {
             ensure_kokkos();
             axis::solver::RegridConfig cfg;
             cfg.method = method;
             cfg.unmapped = axis::solver::UnmappedAction::Ignore;
-            return axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src, dst, cfg);
+            nb::gil_scoped_release release;
+            auto matrix = axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src, dst, cfg);
+            matrix.to_csr();
+            return matrix;
         },
         "src_mesh"_a, "dst_mesh"_a, "method"_a, "Generate interpolation weights between src and dst meshes");
 
     // Dict-based overload: full RegridConfig (Req 12.2)
     m.def(
         "generate_weights",
-        [](const HostMesh &src, const HostMesh &dst, const nb::dict &config) -> HostMatrix {
+        [](HostMesh src, HostMesh dst, const nb::dict &config) -> HostMatrix {
             ensure_kokkos();
             axis::solver::RegridConfig cfg = parse_regrid_config(config);
-            return axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src, dst, cfg);
+            nb::gil_scoped_release release;
+            auto matrix = axis::solver::WeightGenerator::generate<Kokkos::HostSpace>(src, dst, cfg);
+            matrix.to_csr();
+            return matrix;
         },
         "src_mesh"_a, "dst_mesh"_a, "config"_a, "Generate interpolation weights with a RegridConfig dictionary");
 
     m.def(
         "_generate_local_weight_block",
-        [](const HostMesh &src, const HostMesh &dst, const nb::dict &config) -> HostMatrix {
+        [](HostMesh src, HostMesh dst, const nb::dict &config) -> HostMatrix {
             ensure_kokkos();
-            return axis::detail::generate_local_weight_block(src, dst, parse_regrid_config(config));
+            const auto cfg = parse_regrid_config(config);
+            nb::gil_scoped_release release;
+            return axis::detail::generate_local_weight_block(src, dst, cfg);
         },
         "src_mesh"_a, "dst_mesh"_a, "config"_a, "Generate a weight block with mesh-local row and column indices");
 
     m.def(
         "_conservative_tile_bounds",
-        [](const HostMesh &mesh) {
+        [](HostMesh mesh) {
             ensure_kokkos();
             axis::solver::RegridConfig config;
             config.method = axis::solver::InterpolationMethod::Conservative1stOrder;
             config.line_type = axis::solver::LineType::GreatCircle;
+            nb::gil_scoped_release release;
             auto geometry = axis::distributed::detail::search_geometry(mesh, config);
             std::vector<float> bounds(6);
             for (int d = 0; d < 3; ++d) {
@@ -919,255 +1148,63 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "_stencil_query_points",
-        [](const HostMesh &mesh, const nb::dict &config) {
+        [](HostMesh mesh, const nb::dict &config) {
             ensure_kokkos();
-            auto geometry = axis::distributed::detail::search_geometry(mesh, parse_regrid_config(config));
-            auto points = nb::list();
-            for (std::size_t i = 0; i < mesh.n_cells(); ++i)
-                points.append(nb::make_tuple(geometry.points(i, 0), geometry.points(i, 1), geometry.points(i, 2)));
-            return points;
+            const auto cfg = parse_regrid_config(config);
+            const auto n_cells = mesh.n_cells();
+            auto points = std::make_unique<double[]>(elements(n_cells, 3));
+            {
+                nb::gil_scoped_release release;
+                auto geometry = axis::distributed::detail::search_geometry(mesh, cfg);
+                for (std::size_t i = 0; i < n_cells; ++i)
+                    for (int d = 0; d < 3; ++d) points[i * 3 + d] = geometry.points(i, d);
+            }
+            return owned_array(std::move(points), {n_cells, 3});
         },
         "mesh"_a, "config"_a);
 
-    m.def("_pack_reconstruction", [](const HostMatrix &matrix) {
+    m.def("_linear_source_columns", [](const HostMatrix &matrix) {
         const auto &data = matrix.linear_reconstruction();
-        auto indices = [](const auto &view) {
-            std::vector<axis::index_t> result(view.extent(0));
-            for (std::size_t i = 0; i < result.size(); ++i) result[i] = view(i);
-            return result;
-        };
-        auto pairs = [](const auto &view) {
-            std::vector<double> out;
-            for (std::size_t i = 0; i < view.extent(0); ++i) {
-                out.push_back(view(i, 0));
-                out.push_back(view(i, 1));
+        if (!data.enabled) throw std::invalid_argument("matrix has no linear reconstruction");
+        std::vector<axis::index_t> columns;
+        {
+            nb::gil_scoped_release release;
+            std::vector<bool> active(matrix.n_src()), required(matrix.n_src());
+            const auto cells = matrix.factor_col();
+            for (std::size_t k = 0; k < cells.extent(0); ++k) {
+                const auto cell = cells(k);
+                if (cell < 0 || static_cast<std::size_t>(cell) >= matrix.n_src())
+                    throw std::invalid_argument("linear reconstruction column is outside the source extent");
+                active[cell] = required[cell] = true;
             }
-            return out;
-        };
-        return nb::make_tuple(data.limited, pairs(data.moments), indices(data.neighbor_offsets), indices(data.neighbors),
-                              pairs(data.gradient_coefficients), indices(data.control_offsets), pairs(data.control_points));
-    });
-    m.def("_restore_reconstruction", [](HostMatrix &matrix, bool limited, const std::vector<double> &moments,
-                                        const std::vector<axis::index_t> &offsets, const std::vector<axis::index_t> &neighbors,
-                                        const std::vector<double> &coefficients, const std::vector<axis::index_t> &controls,
-                                        const std::vector<double> &points) {
-        using Mem = Kokkos::HostSpace;
-        auto indices = [](const char *name, const auto &values) {
-            Kokkos::View<axis::index_t *, Mem> view(name, values.size());
-            std::copy(values.begin(), values.end(), view.data());
-            return view;
-        };
-        auto pairs = [](const char *name, const auto &values) {
-            Kokkos::View<double *[2], Mem> view(name, values.size() / 2);
-            for (std::size_t i = 0; i < view.extent(0); ++i) {
-                view(i, 0) = values[2 * i];
-                view(i, 1) = values[2 * i + 1];
-            }
-            return view;
-        };
-        if (moments.size() != 2 * matrix.nnz() || offsets.size() != matrix.n_src() + 1 || coefficients.size() != 2 * neighbors.size() ||
-            controls.size() != matrix.n_src() + 1 || points.size() % 2)
-            throw std::invalid_argument("invalid reconstruction payload");
-        auto valid_offsets = [](const auto &values, std::size_t count) {
-            return values.front() == 0 && values.back() >= 0 && static_cast<std::size_t>(values.back()) == count &&
-                   std::is_sorted(values.begin(), values.end());
-        };
-        if (!valid_offsets(offsets, neighbors.size()) || !valid_offsets(controls, points.size() / 2) ||
-            std::any_of(neighbors.begin(), neighbors.end(), [&](auto cell) { return cell < 0 || static_cast<std::size_t>(cell) >= matrix.n_src(); }))
-            throw std::invalid_argument("invalid reconstruction indices");
-        axis::solver::LinearReconstruction<Mem> data;
-        data.enabled = true;
-        data.limited = limited;
-        data.moments = pairs("dask_moments", moments);
-        data.neighbor_offsets = indices("dask_neighbor_offsets", offsets);
-        data.neighbors = indices("dask_neighbors", neighbors);
-        data.gradient_coefficients = pairs("dask_gradient_coefficients", coefficients);
-        data.control_offsets = indices("dask_control_offsets", controls);
-        data.control_points = pairs("dask_control_points", points);
-        matrix.set_linear_reconstruction(std::move(data));
+            for (std::size_t cell = 0; cell < active.size(); ++cell)
+                if (active[cell])
+                    for (auto k = data.neighbor_offsets(cell); k < data.neighbor_offsets(cell + 1); ++k) required[data.neighbors(k)] = true;
+            for (std::size_t cell = 0; cell < required.size(); ++cell)
+                if (required[cell]) columns.push_back(static_cast<axis::index_t>(cell));
+        }
+        auto result = std::make_unique_for_overwrite<axis::index_t[]>(columns.size());
+        std::copy(columns.begin(), columns.end(), result.get());
+        return owned_array(std::move(result), {columns.size()});
     });
 
-    // ─── Apply weights to a 1-D numpy array (Req 12.3) ──────────────────────
-
-    m.def(
-        "apply_weights",
-        [](const HostMatrix &matrix, nb::ndarray<nb::numpy, double, nb::ndim<1>> src_arr) -> nb::ndarray<nb::numpy, double> {
-            ensure_kokkos();
-
-            const std::size_t n_src = src_arr.shape(0);
-            const std::size_t n_dst = matrix.n_dst();
-
-            if (n_src != matrix.n_src()) {
-                throw std::invalid_argument("src array size (" + std::to_string(n_src) + ") != matrix.n_src (" + std::to_string(matrix.n_src()) +
-                                            ")");
-            }
-
-            // Wrap numpy source as field_view (zero-copy)
-            const double *src_ptr = src_arr.data();
-            axis::field_view<const double, 1> src_view(src_ptr, n_src);
-
-            // Allocate destination in an exception-safe unique_ptr
-            auto dst_uniq = std::make_unique<double[]>(n_dst);
-            double *dst_ptr = dst_uniq.get();
-            axis::field_view<double, 1> dst_view(dst_ptr, n_dst);
-
-            // Apply
-            axis::solver::apply<Kokkos::HostSpace>(matrix, src_view, dst_view);
-
-            // Return as numpy array (with ownership transfer)
-            double *raw_ptr = dst_uniq.release();
-            nb::capsule owner(raw_ptr, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            return nb::ndarray<nb::numpy, double>(raw_ptr, {n_dst}, std::move(owner));
-        },
-        "matrix"_a, "src"_a, "Apply interpolation matrix to source field, return destination array");
-
-    // ─── Batch apply: multi-field SpMV (Req 12.6) ────────────────────────────
-
-    m.def(
-        "batch_apply",
-        [](const HostMatrix &matrix, nb::ndarray<nb::numpy, double, nb::ndim<2>> src_arr) -> nb::ndarray<nb::numpy, double> {
-            ensure_kokkos();
-
-            const std::size_t n_src = src_arr.shape(0);
-            const std::size_t n_vars = src_arr.shape(1);
-            const std::size_t n_dst = matrix.n_dst();
-
-            if (n_src != matrix.n_src()) {
-                throw std::invalid_argument("src array shape[0] (" + std::to_string(n_src) + ") != matrix.n_src (" + std::to_string(matrix.n_src()) +
-                                            ")");
-            }
-
-            // Check memory layout (Req 12.7):
-            // AXIS uses layout_left (Fortran-order / column-major).
-            // numpy default is C-order (row-major / layout_right).
-            // We accept both: if C-order, we interpret (n_src, n_vars) as row-major
-            // and manually handle the stride difference by transposing into a
-            // contiguous column-major buffer.
-            const double *src_ptr = src_arr.data();
-
-            // Detect if array is Fortran-contiguous (column-major)
-            // stride(0) == sizeof(double) means column-major (fastest along axis 0)
-            bool is_fortran_order = (src_arr.stride(0) == 1);
-
-            // Allocate a column-major source buffer for AXIS
-            std::vector<double> src_colmajor;
-            if (!is_fortran_order) {
-                // C-order (row-major): src_arr(i, v) is at ptr[i*n_vars + v]
-                // We need column-major: buf(i, v) at buf[i + v*n_src]
-                src_colmajor.resize(n_src * n_vars);
-                for (std::size_t v = 0; v < n_vars; ++v) {
-                    for (std::size_t i = 0; i < n_src; ++i) {
-                        src_colmajor[i + v * n_src] = src_ptr[i * n_vars + v];
-                    }
-                }
-                src_ptr = src_colmajor.data();
-            }
-
-            // Build field_view<const double, 2> over the column-major source
-            axis::field_view<const double, 2> src_view(src_ptr, n_src, n_vars);
-
-            // Allocate column-major destination buffer (exception-safe unique_ptr)
-            auto dst_buf_uniq = std::make_unique<double[]>(n_dst * n_vars);
-            double *dst_buf = dst_buf_uniq.get();
-            axis::field_view<double, 2> dst_view(dst_buf, n_dst, n_vars);
-
-            // Execute batch apply
-            axis::solver::batch_apply<Kokkos::HostSpace>(matrix, src_view, dst_view);
-
-            // Convert back to C-order (row-major) for numpy return
-            // numpy expects shape (n_dst, n_vars) in C-order: dst[j*n_vars + v]
-            auto result_uniq = std::make_unique<double[]>(n_dst * n_vars);
-            double *result = result_uniq.get();
-            for (std::size_t v = 0; v < n_vars; ++v) {
-                for (std::size_t j = 0; j < n_dst; ++j) {
-                    result[j * n_vars + v] = dst_buf[j + v * n_dst];
-                }
-            }
-
-            // Return as numpy array (n_dst, n_vars) in C-order (with ownership transfer)
-            double *raw_ptr = result_uniq.release();
-            nb::capsule owner(raw_ptr, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape[2] = {n_dst, n_vars};
-            return nb::ndarray<nb::numpy, double>(raw_ptr, 2, shape, std::move(owner));
-        },
-        "matrix"_a, "src"_a,
-        "Apply interpolation matrix to multiple fields (cells × variables).\n"
-        "Accepts both C-order and Fortran-order 2-D arrays.");
-
-    // ─── NaN-aware Batch apply: multi-field SpMV with re-normalization ───────
-
-    m.def(
-        "nan_batch_apply",
-        [](const HostMatrix &matrix, nb::ndarray<nb::numpy, double, nb::ndim<2>> src_arr, double na_thres) -> nb::ndarray<nb::numpy, double> {
-            ensure_kokkos();
-
-            const std::size_t n_src = src_arr.shape(0);
-            const std::size_t n_vars = src_arr.shape(1);
-            const std::size_t n_dst = matrix.n_dst();
-
-            if (n_src != matrix.n_src()) {
-                throw std::invalid_argument("src array shape[0] (" + std::to_string(n_src) + ") != matrix.n_src (" + std::to_string(matrix.n_src()) +
-                                            ")");
-            }
-
-            const double *src_ptr = src_arr.data();
-            const bool is_fortran_contig = (src_arr.stride(0) == 1) && (src_arr.stride(1) == static_cast<nb::ssize_t>(n_src));
-
-            // Allocate a column-major source buffer for AXIS (safe for any NumPy strides)
-            std::vector<double> src_colmajor;
-            if (!is_fortran_contig) {
-                src_colmajor.resize(n_src * n_vars);
-                for (std::size_t v = 0; v < n_vars; ++v) {
-                    for (std::size_t i = 0; i < n_src; ++i) {
-                        src_colmajor[i + v * n_src] = src_arr(i, v);
-                    }
-                }
-                src_ptr = src_colmajor.data();
-            }
-
-            // Build field_view<const double, 2> over the column-major source
-            axis::field_view<const double, 2> src_view(src_ptr, n_src, n_vars);
-
-            // Allocate column-major destination buffer (exception-safe unique_ptr)
-            auto dst_buf_uniq = std::make_unique<double[]>(n_dst * n_vars);
-            double *dst_buf = dst_buf_uniq.get();
-            axis::field_view<double, 2> dst_view(dst_buf, n_dst, n_vars);
-
-            // Execute nan batch apply
-            axis::solver::nan_batch_apply<Kokkos::HostSpace>(matrix, src_view, dst_view, na_thres);
-
-            // Convert back to C-order (row-major) for numpy return
-            // numpy expects shape (n_dst, n_vars) in C-order: dst[j*n_vars + v]
-            auto result_uniq = std::make_unique<double[]>(n_dst * n_vars);
-            double *result = result_uniq.get();
-            for (std::size_t v = 0; v < n_vars; ++v) {
-                for (std::size_t j = 0; j < n_dst; ++j) {
-                    result[j * n_vars + v] = dst_buf[j + v * n_dst];
-                }
-            }
-
-            // Return as numpy array (n_dst, n_vars) in C-order (with ownership transfer)
-            double *raw_ptr = result_uniq.release();
-            nb::capsule owner(raw_ptr, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape[2] = {n_dst, n_vars};
-            return nb::ndarray<nb::numpy, double>(raw_ptr, 2, shape, std::move(owner));
-        },
-        "matrix"_a, "src"_a, "na_thres"_a,
-        "Apply interpolation matrix with on-the-fly NaN-aware SpMV re-normalization.\n"
-        "Accepts both C-order and Fortran-order 2-D arrays.");
-
-    // ─── Conservation check ──────────────────────────────────────────────────
+    bind_apply<double>(m);
+    bind_apply<float>(m);
 
     m.def(
         "check_conservation",
-        [](const HostMatrix &matrix, nb::ndarray<nb::numpy, double, nb::ndim<1>> src_arr,
-           nb::ndarray<nb::numpy, double, nb::ndim<1>> dst_arr) -> nb::dict {
+        [](const HostMatrix &matrix, Input<double, 1> src_arr, Input<double, 1> dst_arr, axis::solver::NormType norm_type) -> nb::dict {
             ensure_kokkos();
 
-            axis::field_view<const double, 1> src_view(src_arr.data(), src_arr.shape(0));
-            axis::field_view<const double, 1> dst_view(dst_arr.data(), dst_arr.shape(0));
-
-            auto report = axis::solver::check_conservation<Kokkos::HostSpace>(src_view, dst_view, matrix, axis::solver::NormType::DstArea);
+            if (src_arr.shape(0) != matrix.n_src() || dst_arr.shape(0) != matrix.n_dst())
+                throw std::invalid_argument("source and destination sizes must match the matrix dimensions");
+            auto report = [&] {
+                nb::gil_scoped_release release;
+                std::vector<double> src_scratch, dst_scratch;
+                axis::field_view<const double, 1> src_view(contiguous_ptr_or_pack<double>(src_arr, src_scratch), matrix.n_src());
+                axis::field_view<const double, 1> dst_view(contiguous_ptr_or_pack<double>(dst_arr, dst_scratch), matrix.n_dst());
+                return axis::solver::check_conservation<Kokkos::HostSpace>(src_view, dst_view, matrix, norm_type);
+            }();
 
             nb::dict result;
             result["src_integral"] = report.src_integral;
@@ -1176,7 +1213,7 @@ NB_MODULE(axis_py, m) {
             result["relative_error"] = report.relative_error;
             return result;
         },
-        "matrix"_a, "src"_a, "dst"_a, "Check conservation between source and destination fields");
+        "matrix"_a, "src"_a, "dst"_a, "norm_type"_a = axis::solver::NormType::DstArea, "Check conservation between source and destination fields");
 
     // ─── Tripolar grid detection ─────────────────────────────────────────────
 
@@ -1249,45 +1286,55 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "adjust_by_fraction",
-        [](nb::ndarray<nb::numpy, double, nb::ndim<1>> dst_arr, nb::ndarray<const double, nb::ndim<1>> frac_b) {
+        [](nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::device::cpu> dst_arr, Input<double, 1> frac_b) {
             ensure_kokkos();
             const std::size_t n = dst_arr.shape(0);
             if (frac_b.shape(0) != n) {
                 throw std::invalid_argument("dst and frac_b dimensions must match");
             }
+            if (n > 1 && dst_arr.stride(0) != 1) throw std::invalid_argument("destination must be contiguous for in-place adjustment");
+            require_aligned(dst_arr.data());
+            nb::gil_scoped_release release;
+            std::vector<double> packed;
             axis::field_view<double, 1> dst_view(dst_arr.data(), n);
-            axis::field_view<const double, 1> frac_view(frac_b.data(), n);
+            axis::field_view<const double, 1> frac_view(contiguous_ptr_or_pack<double>(frac_b, packed), n);
             axis::solver::adjust_by_fraction<Kokkos::HostSpace>(dst_view, frac_view);
         },
-        "dst"_a, "frac_b"_a, "Adjust destination field by fraction (modified in-place)");
+        "dst"_a.noconvert(), "frac_b"_a, "Adjust destination field by fraction (modified in-place)");
 
     // ─── Vector weight generation ───────────────────────────────────────────
 
     m.def(
         "generate_vector_weights",
-        [](const HostMesh &src, const HostMesh &dst, nb::ndarray<const double, nb::ndim<1>> src_alpha,
-           nb::ndarray<const double, nb::ndim<1>> dst_alpha, const nb::dict &config) -> std::pair<HostMatrix, HostMatrix> {
+        [](HostMesh src, HostMesh dst, Input<double, 1> src_alpha, Input<double, 1> dst_alpha,
+           const nb::dict &config) -> std::pair<HostMatrix, HostMatrix> {
             ensure_kokkos();
 
             axis::solver::RegridConfig cfg = parse_regrid_config(config);
 
-            Kokkos::View<const double *, Kokkos::HostSpace> src_rot_view(src_alpha.data(), src.n_cells());
-            Kokkos::View<const double *, Kokkos::HostSpace> dst_rot_view(dst_alpha.data(), dst.n_cells());
+            if (src_alpha.shape(0) != src.n_cells() || dst_alpha.shape(0) != dst.n_cells())
+                throw std::invalid_argument("rotation angle lengths must match the source and destination cell counts");
+            nb::gil_scoped_release release;
+            std::vector<double> src_scratch, dst_scratch;
+            Kokkos::View<const double *, Kokkos::HostSpace> src_rot_view(contiguous_ptr_or_pack<double>(src_alpha, src_scratch), src.n_cells());
+            Kokkos::View<const double *, Kokkos::HostSpace> dst_rot_view(contiguous_ptr_or_pack<double>(dst_alpha, dst_scratch), dst.n_cells());
 
             axis::solver::GridRotation<Kokkos::HostSpace> src_rot{src_rot_view};
             axis::solver::GridRotation<Kokkos::HostSpace> dst_rot{dst_rot_view};
 
             auto [W_u, W_v] = axis::solver::VectorWeightGenerator<Kokkos::HostSpace>::generate(src, dst, src_rot, dst_rot, cfg);
 
-            return std::make_pair(W_u, W_v);
+            W_u.to_csr();
+            W_v.to_csr();
+            return std::make_pair(std::move(W_u), std::move(W_v));
         },
         "src_mesh"_a, "dst_mesh"_a, "src_alpha"_a, "dst_alpha"_a, "config"_a,
         "Generate coupled vector interpolation weights for U and V wind components");
 
     m.def(
         "vector_transform",
-        [](const HostMatrix &W_u, const HostMatrix &W_v, nb::ndarray<nb::numpy, double, nb::ndim<2>> u,
-           nb::ndarray<nb::numpy, double, nb::ndim<2>> v) -> std::pair<nb::ndarray<nb::numpy, double>, nb::ndarray<nb::numpy, double>> {
+        [](HostMatrix &W_u, HostMatrix &W_v, Input<double, 2> u,
+           Input<double, 2> v) -> std::pair<nb::ndarray<nb::numpy, double>, nb::ndarray<nb::numpy, double>> {
             ensure_kokkos();
 
             const std::size_t n_src = u.shape(0);
@@ -1295,48 +1342,30 @@ NB_MODULE(axis_py, m) {
             if (v.shape(0) != n_src || v.shape(1) != n_vars) {
                 throw std::invalid_argument("vector_transform: u and v must have identical shapes (n_src, n_vars)");
             }
-            const std::size_t n_dst = W_u.n_dst();
-            // Setup combined source buffer: [2 * n_src, n_vars]
-            // where first n_src rows are U, and next n_src rows are V.
-            std::vector<double> uv_colmajor(2 * n_src * n_vars);
-            for (std::size_t var = 0; var < n_vars; ++var) {
-                for (std::size_t i = 0; i < n_src; ++i) {
-                    uv_colmajor[i + var * 2 * n_src] = u(i, var);
-                    uv_colmajor[i + n_src + var * 2 * n_src] = v(i, var);
+            const auto combined_rows = elements(2, n_src);
+            if (combined_rows != W_u.n_src() || W_v.n_src() != W_u.n_src() || W_v.n_dst() != W_u.n_dst())
+                throw std::invalid_argument("vector_transform: weight dimensions must match both components");
+            require_aligned(u.data());
+            require_aligned(v.data());
+            W_u.to_csr();
+            W_v.to_csr();
+            const auto n_dst = W_u.n_dst();
+            auto dst_u = std::make_unique<double[]>(elements(n_dst, n_vars));
+            auto dst_v = std::make_unique<double[]>(elements(n_dst, n_vars));
+            if (n_vars && n_dst) {
+                nb::gil_scoped_release release;
+                std::vector<double> uv(elements(combined_rows, n_vars));
+                for (std::size_t var = 0; var < n_vars; ++var) {
+                    for (std::size_t i = 0; i < n_src; ++i) {
+                        uv[i + var * combined_rows] = u(i, var);
+                        uv[i + n_src + var * combined_rows] = v(i, var);
+                    }
                 }
+                const Kokkos::LayoutLeft src_layout(combined_rows, n_vars), dst_layout(n_dst, n_vars);
+                run_batch(W_u, uv.data(), dst_u.get(), src_layout, dst_layout, false, 1.0);
+                run_batch(W_v, uv.data(), dst_v.get(), src_layout, dst_layout, false, 1.0);
             }
-
-            axis::field_view<const double, 2> uv_view(uv_colmajor.data(), 2 * n_src, n_vars);
-
-            auto dst_u_uniq = std::make_unique<double[]>(n_dst * n_vars);
-            auto dst_v_uniq = std::make_unique<double[]>(n_dst * n_vars);
-
-            axis::field_view<double, 2> dst_u_view(dst_u_uniq.get(), n_dst, n_vars);
-            axis::field_view<double, 2> dst_v_view(dst_v_uniq.get(), n_dst, n_vars);
-
-            axis::solver::batch_apply<Kokkos::HostSpace>(W_u, uv_view, dst_u_view);
-            axis::solver::batch_apply<Kokkos::HostSpace>(W_v, uv_view, dst_v_view);
-
-            // Reconstruct row-major for Python return
-            auto res_u_uniq = std::make_unique<double[]>(n_dst * n_vars);
-            auto res_v_uniq = std::make_unique<double[]>(n_dst * n_vars);
-
-            for (std::size_t var = 0; var < n_vars; ++var) {
-                for (std::size_t j = 0; j < n_dst; ++j) {
-                    res_u_uniq[j * n_vars + var] = dst_u_uniq[j + var * n_dst];
-                    res_v_uniq[j * n_vars + var] = dst_v_uniq[j + var * n_dst];
-                }
-            }
-
-            double *raw_u = res_u_uniq.release();
-            nb::capsule owner_u(raw_u, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape[2] = {n_dst, n_vars};
-
-            double *raw_v = res_v_uniq.release();
-            nb::capsule owner_v(raw_v, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-
-            return std::make_pair(nb::ndarray<nb::numpy, double>(raw_u, 2, shape, std::move(owner_u)),
-                                  nb::ndarray<nb::numpy, double>(raw_v, 2, shape, std::move(owner_v)));
+            return std::make_pair(owned_array(std::move(dst_u), {n_dst, n_vars}, true), owned_array(std::move(dst_v), {n_dst, n_vars}, true));
         },
         "W_u"_a, "W_v"_a, "u"_a, "v"_a, "Perform coupled SpMV remapping for vector fields");
 
@@ -1361,8 +1390,9 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "interpolate_vertical",
-        [](nb::ndarray<const double, nb::ndim<2>> src_field, nb::ndarray<const double, nb::ndim<1>> src_levels_1d,
-           nb::ndarray<const double, nb::ndim<1>> dst_levels_1d, double tension) -> nb::ndarray<nb::numpy, double> {
+        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_field,
+           nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> src_levels_1d,
+           nb::ndarray<const double, nb::ndim<1>, nb::c_contig, nb::device::cpu> dst_levels_1d, double tension) -> nb::ndarray<nb::numpy, double> {
             ensure_kokkos();
 
             std::size_t n_col = src_field.shape(0);
@@ -1374,15 +1404,21 @@ NB_MODULE(axis_py, m) {
             }
 
             // Exception-safe unique_ptr allocation
-            auto dst_uniq = std::make_unique<double[]>(n_col * n_dst_lev);
+            auto dst_uniq = std::make_unique<double[]>(elements(n_col, n_dst_lev));
             double *dst_ptr = dst_uniq.get();
 
+            require_aligned(src_field.data());
+            require_aligned(src_levels_1d.data());
+            require_aligned(dst_levels_1d.data());
             Kokkos::View<const double **, Kokkos::HostSpace> src_view(src_field.data(), n_col, n_src_lev);
             Kokkos::View<double **, Kokkos::HostSpace> dst_view(dst_ptr, n_col, n_dst_lev);
             Kokkos::View<const double *, Kokkos::HostSpace> src_lev_view(src_levels_1d.data(), n_src_lev);
             Kokkos::View<const double *, Kokkos::HostSpace> dst_lev_view(dst_levels_1d.data(), n_dst_lev);
 
-            axis::solver::VerticalRegridder<Kokkos::HostSpace>::interpolate(src_view, dst_view, src_lev_view, dst_lev_view, tension);
+            {
+                nb::gil_scoped_release release;
+                axis::solver::VerticalRegridder<Kokkos::HostSpace>::interpolate(src_view, dst_view, src_lev_view, dst_lev_view, tension);
+            }
 
             // Relinquish ownership to Python capsule
             double *raw_ptr = dst_uniq.release();
@@ -1394,8 +1430,9 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "interpolate_vertical_varying",
-        [](nb::ndarray<const double, nb::ndim<2>> src_field, nb::ndarray<const double, nb::ndim<2>> src_levels_2d,
-           nb::ndarray<const double, nb::ndim<2>> dst_levels_2d, double tension) -> nb::ndarray<nb::numpy, double> {
+        [](nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_field,
+           nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> src_levels_2d,
+           nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu> dst_levels_2d, double tension) -> nb::ndarray<nb::numpy, double> {
             ensure_kokkos();
 
             std::size_t n_col = src_field.shape(0);
@@ -1410,15 +1447,21 @@ NB_MODULE(axis_py, m) {
             }
 
             // Exception-safe unique_ptr allocation
-            auto dst_uniq = std::make_unique<double[]>(n_col * n_dst_lev);
+            auto dst_uniq = std::make_unique<double[]>(elements(n_col, n_dst_lev));
             double *dst_ptr = dst_uniq.get();
 
+            require_aligned(src_field.data());
+            require_aligned(src_levels_2d.data());
+            require_aligned(dst_levels_2d.data());
             Kokkos::View<const double **, Kokkos::HostSpace> src_view(src_field.data(), n_col, n_src_lev);
             Kokkos::View<double **, Kokkos::HostSpace> dst_view(dst_ptr, n_col, n_dst_lev);
             Kokkos::View<const double **, Kokkos::HostSpace> src_lev_view(src_levels_2d.data(), n_col, n_src_lev);
             Kokkos::View<const double **, Kokkos::HostSpace> dst_lev_view(dst_levels_2d.data(), n_col, n_dst_lev);
 
-            axis::solver::VerticalRegridder<Kokkos::HostSpace>::interpolate(src_view, dst_view, src_lev_view, dst_lev_view, tension);
+            {
+                nb::gil_scoped_release release;
+                axis::solver::VerticalRegridder<Kokkos::HostSpace>::interpolate(src_view, dst_view, src_lev_view, dst_lev_view, tension);
+            }
 
             // Relinquish ownership to Python capsule
             double *raw_ptr = dst_uniq.release();
@@ -1498,7 +1541,8 @@ NB_MODULE(axis_py, m) {
 
     m.def(
         "bilinear_weights",
-        [](nb::ndarray<const double, nb::ndim<1>> quad_u, nb::ndarray<const double, nb::ndim<1>> quad_v, double pu, double pv) -> nb::object {
+        [](nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> quad_u, nb::ndarray<const double, nb::ndim<1>, nb::device::cpu> quad_v, double pu,
+           double pv) -> nb::object {
             if (quad_u.shape(0) != 4 || quad_v.shape(0) != 4) {
                 throw std::invalid_argument("quad_u and quad_v must have exactly 4 vertices");
             }

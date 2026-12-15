@@ -28,6 +28,7 @@
 #include <axis/solver/linear_reconstruction.hpp>
 #include <axis/types.hpp>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 
 namespace axis::solver {
@@ -197,6 +198,10 @@ class InterpolationMatrix {
 
         const auto n_nz = nnz();
         const auto n_rows = n_dst_;
+        constexpr auto max_index = static_cast<std::size_t>(std::numeric_limits<index_t>::max());
+        if (n_nz > max_index || n_rows > max_index || n_src_ > max_index) throw std::invalid_argument("matrix exceeds CSR index range");
+        if (factor_row_.extent(0) != n_nz || factor_col_.extent(0) != n_nz)
+            throw std::invalid_argument("COO index array lengths must match the weight count");
 
         if (n_nz == 0) {
             // Empty matrix: just allocate zero-sized CSR arrays
@@ -204,6 +209,7 @@ class InterpolationMatrix {
             col_idx_ = Kokkos::View<index_t *, MemorySpace>("csr_col_idx", 0);
             csr_vals_ = Kokkos::View<double *, MemorySpace>("csr_vals", 0);
             // row_ptr is already zero-initialized by Kokkos
+            build_kk_crs_matrix();
             has_csr_ = true;
             return;
         }
@@ -256,8 +262,14 @@ class InterpolationMatrix {
 
         // Count entries per row
         for (std::size_t k = 0; k < n_nz; ++k) {
-            const auto row_idx = h_row.data()[h_perm.data()[k]];
-            h_row_ptr_csr.data()[row_idx + 1]++;
+            const auto original = h_perm(k);
+            const auto row_idx = h_row(original);
+            const auto col_idx = h_col(original);
+            if (row_idx < 0 || static_cast<std::size_t>(row_idx) >= n_rows)
+                throw std::invalid_argument("COO row index is outside the destination extent");
+            if (col_idx < 0 || static_cast<std::size_t>(col_idx) >= n_src_)
+                throw std::invalid_argument("COO column index is outside the source extent");
+            h_row_ptr_csr(static_cast<std::size_t>(row_idx) + 1)++;
         }
 
         // Exclusive prefix sum to get row_ptr
@@ -273,13 +285,9 @@ class InterpolationMatrix {
         }
 
         // --- Step 3: Copy CSR arrays to target MemorySpace ---
-        row_ptr_ = Kokkos::View<index_t *, MemorySpace>("csr_row_ptr", n_rows + 1);
-        col_idx_ = Kokkos::View<index_t *, MemorySpace>("csr_col_idx", n_nz);
-        csr_vals_ = Kokkos::View<double *, MemorySpace>("csr_vals", n_nz);
-
-        Kokkos::deep_copy(row_ptr_, h_row_ptr_csr);
-        Kokkos::deep_copy(col_idx_, h_col_idx);
-        Kokkos::deep_copy(csr_vals_, h_csr_vals);
+        row_ptr_ = Kokkos::create_mirror_view_and_copy(MemorySpace{}, h_row_ptr_csr);
+        col_idx_ = Kokkos::create_mirror_view_and_copy(MemorySpace{}, h_col_idx);
+        csr_vals_ = Kokkos::create_mirror_view_and_copy(MemorySpace{}, h_csr_vals);
 
         if (linear_.enabled) {
             auto h_moments = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, linear_.moments);
@@ -289,6 +297,7 @@ class InterpolationMatrix {
                 for (int d = 0; d < 2; ++d) sorted(k, d) = h_moments(h_perm(k), d);
             Kokkos::deep_copy(linear_.csr_moments, sorted);
         }
+        build_kk_crs_matrix();
         has_csr_ = true;
     }
 
@@ -316,40 +325,12 @@ class InterpolationMatrix {
         return csr_vals_;
     }
 
-    /// Lazily-built, cached KokkosKernels CrsMatrix wrapping the CSR arrays.
-    ///
-    /// The interpolation weights never change after to_csr(), so the derived
-    /// KokkosSparse::CrsMatrix operator (row_map/entries/vals + graph) can be
-    /// built once and reused across every apply() call. On first invocation
-    /// this deep-copies the CSR structure into non-const backing Views (held as
-    /// mutable members so they outlive the returned matrix, whose graph does
-    /// not own the row_map/entries) and constructs the CrsMatrix; subsequent
-    /// calls return the cached matrix unchanged.
-    ///
-    /// KokkosKernels is a required dependency of AXIS (enforced in
-    /// libs/axis/CMakeLists.txt), so this accessor is always available.
-    ///
-    /// Uses the same index_t/device types as axis::solver::apply.
-    ///
-    /// @pre is_csr() == true
+    /// KokkosKernels operator built by to_csr() for scalar weights.
+    /// @pre is_csr() && !has_linear_reconstruction()
     using kk_device_t = Kokkos::Device<typename MemorySpace::execution_space, MemorySpace>;
     using kk_crs_matrix_t = KokkosSparse::CrsMatrix<double, index_t, kk_device_t, void, index_t>;
 
     [[nodiscard]] const kk_crs_matrix_t &kk_crs_matrix() const {
-        if (!kk_csr_built_) {
-            using graph_t = typename kk_crs_matrix_t::staticcrsgraph_type;
-
-            kk_row_map_ = Kokkos::View<index_t *, MemorySpace>("kk_row_map", row_ptr_.extent(0));
-            Kokkos::deep_copy(kk_row_map_, row_ptr_);
-            kk_entries_ = Kokkos::View<index_t *, MemorySpace>("kk_entries", col_idx_.extent(0));
-            Kokkos::deep_copy(kk_entries_, col_idx_);
-            kk_vals_ = Kokkos::View<double *, MemorySpace>("kk_vals", csr_vals_.extent(0));
-            Kokkos::deep_copy(kk_vals_, csr_vals_);
-
-            graph_t graph(kk_entries_, kk_row_map_);
-            kk_crs_matrix_ = kk_crs_matrix_t("axis_spmv", static_cast<index_t>(n_src_), kk_vals_, graph);
-            kk_csr_built_ = true;
-        }
         return kk_crs_matrix_;
     }
 
@@ -400,15 +381,14 @@ class InterpolationMatrix {
     Kokkos::View<double *, MemorySpace> csr_vals_;  ///< values [nnz]
     bool has_csr_{false};                           ///< CSR representation available
 
-    // Lazily-built cache of the derived KokkosKernels CrsMatrix. Because apply()
-    // takes a const InterpolationMatrix&, these are mutable. The row_map/entries
-    // backing Views must persist as members: the CrsMatrix graph references them
-    // without owning copies.
-    mutable Kokkos::View<index_t *, MemorySpace> kk_row_map_;  ///< non-const row_map backing the cached graph
-    mutable Kokkos::View<index_t *, MemorySpace> kk_entries_;  ///< non-const entries backing the cached graph
-    mutable Kokkos::View<double *, MemorySpace> kk_vals_;      ///< non-const values backing the cached matrix
-    mutable kk_crs_matrix_t kk_crs_matrix_;                    ///< cached KokkosKernels CrsMatrix
-    mutable bool kk_csr_built_{false};                         ///< true once the cached matrix is built
+    void build_kk_crs_matrix() {
+        if (linear_.enabled) return;
+        using graph_t = typename kk_crs_matrix_t::staticcrsgraph_type;
+        graph_t graph(col_idx_, row_ptr_);
+        kk_crs_matrix_ = kk_crs_matrix_t("axis_spmv", static_cast<index_t>(n_src_), csr_vals_, graph);
+    }
+
+    kk_crs_matrix_t kk_crs_matrix_;
 };
 
 }  // namespace axis::solver

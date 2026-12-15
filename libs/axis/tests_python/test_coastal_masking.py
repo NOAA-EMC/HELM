@@ -1,6 +1,5 @@
-# test_coastal_masking.py
-#
-# Verifies spatial coastline masking and conservative weight normalization.
+# SPDX-License-Identifier: Apache-2.0
+"""Regression coverage for participation masks and conservative normalization."""
 
 import numpy as np
 import xarray as xr
@@ -8,32 +7,25 @@ from axis import Regridder
 
 
 def test_coastal_mask_application():
-    # 4x4 source grid
-    lons_in = np.linspace(-10, 10, 4)
-    lats_in = np.linspace(-10, 10, 4)
-    ds_in = xr.Dataset(coords={"lat": lats_in, "lon": lons_in})
+    source = xr.Dataset(coords={"lat": [-15, -5, 5, 15], "lon": [-15, -5, 5, 15]})
+    source_mask = np.ones((4, 4), dtype=np.int32)
+    source_mask[:2, :2] = 0
+    values = np.ones((4, 4))
+    values[source_mask == 0] = 1e12
 
-    # 2x2 target grid
-    lons_out = np.linspace(-10, 10, 2)
-    lats_out = np.linspace(-10, 10, 2)
-    ds_out = xr.Dataset(coords={"lat": lats_out, "lon": lons_out})
+    dst_mask = np.ones_like(source_mask)
+    dst_mask[-1, -1] = 0
+    regridder = Regridder(
+        source,
+        source,
+        method="conservative",
+        norm_type="dstarea",
+        extrap_method="none",
+        src_mask=source_mask,
+        dst_mask=dst_mask,
+    )
+    result = regridder(values)
 
-    # Create a source land mask: 0 representing dry land, 1 representing ocean
-    # Let's set one quadrant to be land
-    src_mask = np.ones((4, 4), dtype=np.int32)
-    src_mask[0:2, 0:2] = 0  # Top-left quadrant is land
-
-    # Generate weights with coastal mask
-    regridder = Regridder(method="conservative", src_mask=src_mask)
-    regridder.fit(ds_in, ds_out, src_mask=src_mask)
-
-    # Let's verify that a flat wet field preserves values under fracarea normalization
-    src_data = np.ones((4, 4), dtype=np.float64)
-
-    # Apply weights
-    res = regridder.transform(src_data)
-
-    # Under conservative fracarea normalization, the sum of overlap areas is divided by the
-    # total wet active source fractions. Thus, active unmasked regions still remap to 1.0.
-    assert res.shape == (2, 2)
-    assert not np.any(np.isnan(res))
+    active = (source_mask != 0) & (dst_mask != 0)
+    np.testing.assert_array_equal(result[~active], 0.0)
+    np.testing.assert_allclose(result[active], 1.0, rtol=1e-12, atol=1e-12)

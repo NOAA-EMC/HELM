@@ -9,23 +9,80 @@ execution where weights are installed once per worker.
 import logging
 import time
 import uuid
-import weakref
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
 from . import axis_py
-from .core import _WORKER_CACHE, _apply_weights_core, _register_weight_plugin, _setup_worker_cache, _validate_core_dimension_chunks
+from .core import _apply_weights_core, _validate_core_dimension_chunks, _WeightLease
 from .grid import (
     CurvilinearGrid,
+    GaussianGrid,
     Geometry,
+    GridFactory,
     RectilinearGrid,
-    UnstructuredMesh,
+    XarrayGeometry,
     _get_mesh_info,
 )
 
 logger = logging.getLogger("axis")
+
+
+_METHODS = {
+    "bilinear": axis_py.Method.Bilinear,
+    "nearest": axis_py.Method.NearestNeighbor,
+    "nearest_neighbor": axis_py.Method.NearestNeighbor,
+    "bicubic": axis_py.Method.Bicubic,
+    "patch": axis_py.Method.Patch,
+    "conservative": axis_py.Method.Conservative,
+    "conservative1storder": axis_py.Method.Conservative,
+    "conservative2nd": axis_py.Method.Conservative2ndOrder,
+    "conservative2ndorder": axis_py.Method.Conservative2ndOrder,
+}
+_LINE_TYPES = {"great_circle": axis_py.LineType.GreatCircle, "cartesian": axis_py.LineType.Cartesian}
+_NORM_TYPES = {"dstarea": axis_py.NormType.DstArea, "fracarea": axis_py.NormType.FracArea}
+_UNMAPPED_ACTIONS = {"ignore": axis_py.UnmappedAction.Ignore, "error": axis_py.UnmappedAction.Error}
+
+
+def _enum_option(name, value, options):
+    try:
+        return options[value.lower()]
+    except (AttributeError, KeyError) as exc:
+        raise ValueError(f"Unknown {name}: {value!r}. Choose from {list(options)}") from exc
+
+
+def _to_geometry(obj, method, *, periodic):
+    if isinstance(obj, Geometry):
+        return obj
+    if isinstance(obj, (xr.Dataset, xr.DataArray)):
+        return GridFactory.from_xarray(obj, method=method, periodic=periodic)
+    if isinstance(obj, dict):
+        return GridFactory.from_dict(obj, periodic=periodic)
+    raise TypeError(f"Unsupported geometry container: {type(obj)}")
+
+
+def _spatial_layout(geometry, mesh):
+    if isinstance(geometry, XarrayGeometry):
+        ds = geometry.ds
+        if isinstance(ds, xr.DataArray):
+            ds = ds.to_dataset(name="_axis_field")
+        _, _, shape, dims, unstructured = _get_mesh_info(ds, geometry.method)
+    elif isinstance(geometry, (RectilinearGrid, GaussianGrid)):
+        shape, dims, unstructured = (len(geometry.lats), len(geometry.lons)), ("lat", "lon"), False
+    elif isinstance(geometry, CurvilinearGrid):
+        shape, dims, unstructured = geometry.lons.shape, ("y", "x"), False
+    else:
+        shape, dims, unstructured = (mesh.n_cells,), ("ncol",), True
+
+    if np.prod(shape) != mesh.n_cells:
+        raise ValueError(f"Grid shape {shape} does not match the mesh's {mesh.n_cells} cells")
+    return shape, dims, unstructured
+
+
+def _set_cell_mask(mesh, mask):
+    if mask is not None:
+        mesh.set_cell_mask(np.asarray(mask, dtype=np.int32).ravel())
 
 
 class Regridder:
@@ -36,8 +93,14 @@ class Regridder:
     arrays on synchronous, threaded, or Dask Distributed schedulers.
     """
 
-    source_grid_ds: xr.Dataset | None
-    target_grid_ds: xr.Dataset | None
+    source_grid_ds: xr.Dataset | xr.DataArray | None
+    target_grid_ds: xr.Dataset | xr.DataArray | None
+    _shape_source: tuple[int, ...]
+    _shape_target: tuple[int, ...]
+    _dims_source: tuple[str, ...]
+    _dims_target: tuple[str, ...]
+    _src_geom: Geometry | None
+    _dst_geom: Geometry | None
 
     def __init__(
         self,
@@ -53,6 +116,8 @@ class Regridder:
         src_mask: np.ndarray | xr.DataArray | None = None,
         dst_mask: np.ndarray | xr.DataArray | None = None,
         norm_type: str = "fracarea",
+        extrap_method: str | None = None,
+        use_limiter: bool | None = None,
     ):
         """
         Initialize the regridder by generating spatial interpolation weights in C++,
@@ -65,45 +130,41 @@ class Regridder:
         self.skipna = skipna
         self.na_thres = na_thres
         self.norm_type = norm_type
+        self.extrap_method = extrap_method
+        self.use_limiter = use_limiter
         self._uid = str(uuid.uuid4())
         self._weights_matrix: axis_py.Matrix | None = None
         self._serialized_weights: bytes | None = None
         self._total_weights: np.ndarray | None = None
-        self._registered_clients: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
-
-        self._method_map = {
-            "bilinear": axis_py.Method.Bilinear,
-            "nearest": axis_py.Method.NearestNeighbor,
-            "bicubic": axis_py.Method.Bicubic,
-            "patch": axis_py.Method.Patch,
-            "conservative": axis_py.Method.Conservative,
-            "conservative1storder": axis_py.Method.Conservative,
-            "conservative2nd": axis_py.Method.Conservative2ndOrder,
-            "conservative2ndorder": axis_py.Method.Conservative2ndOrder,
-        }
-
-        self._line_type_map = {
-            "great_circle": axis_py.LineType.GreatCircle,
-            "cartesian": axis_py.LineType.Cartesian,
-        }
+        self._lease: _WeightLease | None = None
+        self.source_grid_ds = None
+        self.target_grid_ds = None
+        self._src_geom = None
+        self._dst_geom = None
+        _enum_option("norm_type", norm_type, _NORM_TYPES)
+        _enum_option("unmapped action", unmapped, _UNMAPPED_ACTIONS)
 
         if weights_file is not None:
             # Load pre-computed weights from file, completely bypassing weight generation
             with open(weights_file, "rb") as f:
                 self._serialized_weights = f.read()
             self._weights_matrix = axis_py.Matrix.from_bytes(self._serialized_weights)
+            self._weights_matrix.to_csr()
 
-            if ds_in is not None and ds_out is not None:
-                self._src_geom = ds_in if isinstance(ds_in, Geometry) else None
-                self._dst_geom = ds_out if isinstance(ds_out, Geometry) else None
-                from .grid import _get_mesh_info
+            self._shape_source = (self._weights_matrix.n_src,)
+            self._dims_source = ("ncol",)
+            self._shape_target = (self._weights_matrix.n_dst,)
+            self._dims_target = ("ncol",)
+            self._is_unstructured_src = True
 
-                if isinstance(ds_in, (xr.Dataset, xr.DataArray)):
-                    _, _, self._shape_source, self._dims_source, self._is_unstructured_src = _get_mesh_info(ds_in)
-                    self.source_grid_ds = ds_in
-                if isinstance(ds_out, (xr.Dataset, xr.DataArray)):
-                    _, _, self._shape_target, self._dims_target, _ = _get_mesh_info(ds_out)
-                    self.target_grid_ds = ds_out
+            if isinstance(ds_in, (xr.Dataset, xr.DataArray)):
+                _, _, self._shape_source, self._dims_source, self._is_unstructured_src = _get_mesh_info(ds_in)
+                self.source_grid_ds = ds_in
+            if isinstance(ds_out, (xr.Dataset, xr.DataArray)):
+                _, _, self._shape_target, self._dims_target, _ = _get_mesh_info(ds_out)
+                self.target_grid_ds = ds_out
+            if self.skipna:
+                self._total_weights = axis_py.apply_weights(self._weights_matrix, np.ones(self._weights_matrix.n_src))
         else:
             if ds_in is not None and ds_out is not None:
                 self.fit(ds_in, ds_out, src_mask=src_mask, dst_mask=dst_mask)
@@ -118,117 +179,38 @@ class Regridder:
         """
         Generate spatial interpolation weights (SpMV matrices) from source to destination.
         """
-        self.close()
+        self._reset_weights()
         self._uid = str(uuid.uuid4())
         t0 = time.perf_counter()
         logger.info("AXIS: Initiating high-performance weight matrix generation...")
 
-        from .grid import GridFactory
-
-        # 1. Normalize source and target geometries
-        if isinstance(src, Geometry):
-            self._src_geom = src
-        elif isinstance(src, (xr.Dataset, xr.DataArray)):
-            self._src_geom = GridFactory.from_xarray(src, method=self.method)
-        elif isinstance(src, dict):
-            lons = np.asarray(src.get("lon") if src.get("lon") is not None else src.get("lons"))
-            lats = np.asarray(src.get("lat") if src.get("lat") is not None else src.get("lats"))
-            if lons.ndim == 1:
-                self._src_geom = RectilinearGrid(lons, lats)
-            else:
-                self._src_geom = CurvilinearGrid(lons, lats)
-        else:
-            raise TypeError(f"Unsupported source geometry container: {type(src)}")
-
-        if isinstance(dst, Geometry):
-            self._dst_geom = dst
-        elif isinstance(dst, (xr.Dataset, xr.DataArray)):
-            self._dst_geom = GridFactory.from_xarray(dst, method=self.method)
-        elif isinstance(dst, dict):
-            lons = np.asarray(dst.get("lon") if dst.get("lon") is not None else dst.get("lons"))
-            lats = np.asarray(dst.get("lat") if dst.get("lat") is not None else dst.get("lats"))
-            if lons.ndim == 1:
-                self._dst_geom = RectilinearGrid(lons, lats)
-            else:
-                self._dst_geom = CurvilinearGrid(lons, lats)
-        else:
-            raise TypeError(f"Unsupported target geometry container: {type(dst)}")
-
-        # 2. Re-extract dimensions and shapes
-        if isinstance(src, (xr.Dataset, xr.DataArray)):
-            _, _, self._shape_source, self._dims_source, self._is_unstructured_src = _get_mesh_info(src, self.method)
-            self.source_grid_ds = src
-        else:
-            if isinstance(self._src_geom, RectilinearGrid):
-                self._shape_source = (len(self._src_geom.lats), len(self._src_geom.lons))
-                self._dims_source = ("lat", "lon")
-            elif isinstance(self._src_geom, CurvilinearGrid):
-                self._shape_source = self._src_geom.lons.shape
-                self._dims_source = ("y", "x")
-            else:
-                self._shape_source = (len(cast(UnstructuredMesh, self._src_geom).coords),)
-                self._dims_source = ("ncol",)
-            self._is_unstructured_src = not hasattr(self._src_geom, "lons")
-            self.source_grid_ds = None
-
-        if isinstance(dst, (xr.Dataset, xr.DataArray)):
-            _, _, self._shape_target, self._dims_target, _ = _get_mesh_info(dst, self.method)
-            self.target_grid_ds = dst
-        else:
-            if isinstance(self._dst_geom, RectilinearGrid):
-                self._shape_target = (len(self._dst_geom.lats), len(self._dst_geom.lons))
-                self._dims_target = ("lat", "lon")
-            elif isinstance(self._dst_geom, CurvilinearGrid):
-                self._shape_target = self._dst_geom.lons.shape
-                self._dims_target = ("y", "x")
-            else:
-                self._shape_target = (len(cast(UnstructuredMesh, self._dst_geom).coords),)
-                self._dims_target = ("ncol",)
-            self.target_grid_ds = None
-
-        # 3. Compile weight mapping
-        src_mesh = self._src_geom.to_mesh()
-        dst_mesh = self._dst_geom.to_mesh()
-
-        method_lower = self.method.lower()
-        if method_lower not in self._method_map:
-            raise ValueError(f"Unknown interpolation method: {self.method}. Choose from {list(self._method_map.keys())}")
-        self._axis_method = self._method_map[method_lower]
-
-        line_type_lower = self.line_type.lower()
-        if line_type_lower not in self._line_type_map:
-            raise ValueError(f"Unknown line type: {self.line_type}. Choose from {list(self._line_type_map.keys())}")
-        self._axis_line_type = self._line_type_map[line_type_lower]
-
-        norm_map = {
-            "dstarea": axis_py.NormType.DstArea,
-            "fracarea": axis_py.NormType.FracArea,
-        }
-        axis_norm = norm_map.get(self.norm_type.lower(), axis_py.NormType.FracArea)
-
+        self._axis_method = _enum_option("interpolation method", self.method, _METHODS)
+        self._axis_line_type = _enum_option("line type", self.line_type, _LINE_TYPES)
         config = {
             "method": self._axis_method,
-            "periodic": self.periodic,
             "line_type": self._axis_line_type,
-            "norm_type": axis_norm,
-            "unmapped": axis_py.UnmappedAction.Ignore if self.unmapped == "ignore" else axis_py.UnmappedAction.Error,
+            "norm_type": _enum_option("norm_type", self.norm_type, _NORM_TYPES),
+            "unmapped": _enum_option("unmapped action", self.unmapped, _UNMAPPED_ACTIONS),
         }
+        if self.extrap_method is not None:
+            config["extrap_method"] = self.extrap_method
+        if self.use_limiter is not None:
+            config["use_limiter"] = self.use_limiter
 
-        # Inject masks if provided
-        if src_mask is not None:
-            config["src_mask"] = np.asarray(src_mask, dtype=np.int32)
-        if dst_mask is not None:
-            config["dst_mask"] = np.asarray(dst_mask, dtype=np.int32)
+        self._src_geom = _to_geometry(src, self.method, periodic=self.periodic)
+        self._dst_geom = _to_geometry(dst, self.method, periodic=False)
+        src_mesh = self._src_geom.to_mesh()
+        dst_mesh = self._dst_geom.to_mesh()
+        self._shape_source, self._dims_source, self._is_unstructured_src = _spatial_layout(self._src_geom, src_mesh)
+        self._shape_target, self._dims_target, _ = _spatial_layout(self._dst_geom, dst_mesh)
+        self.source_grid_ds = self._src_geom.ds if isinstance(self._src_geom, XarrayGeometry) else None
+        self.target_grid_ds = self._dst_geom.ds if isinstance(self._dst_geom, XarrayGeometry) else None
 
+        _set_cell_mask(src_mesh, src_mask)
+        _set_cell_mask(dst_mesh, dst_mask)
         self._weights_matrix = axis_py.generate_weights(src_mesh, dst_mesh, config)
-        # to_bytes() serializes only first-order weights; skip it for matrices
-        # carrying field-dependent linear reconstruction so no path can silently
-        # reload a degraded 1st-order operator. Serialization-dependent APIs
-        # (to_file, to_esmf, Dask Distributed) reject such matrices explicitly.
-        if self._weights_matrix.has_linear_reconstruction:
-            self._serialized_weights = None
-        else:
-            self._serialized_weights = self._weights_matrix.to_bytes()
+        self._weights_matrix.to_csr()
+        self._serialized_weights = self._weights_matrix.to_bytes()
 
         # Compute total weights sum for NaN-aware re-normalization
         if self.skipna:
@@ -273,77 +255,36 @@ class Regridder:
         """
         Save the compiled sparse regridding weights to a binary file for future reuse.
         """
-        if self._weights_matrix is not None and self._weights_matrix.has_linear_reconstruction:
-            raise ValueError(
-                "Binary weight serialization does not support field-dependent linear reconstruction "
-                "(Conservative2ndOrder); saving would silently degrade the operator to 1st order."
-            )
         if self._serialized_weights is None:
             raise RuntimeError("Cannot save weights: Regridder has not been compiled or fit.")
         with open(filename, "wb") as f:
             f.write(self._serialized_weights)
 
     def close(self) -> None:
-        """Release this regridder's native weights, cache entries, and worker plugins."""
-        weights_key = f"weights_{self._uid}"
-        total_key = f"tw_{self._uid}_sum"
-        _WORKER_CACHE.pop(weights_key, None)
-        _WORKER_CACHE.pop(total_key, None)
-        for client, plugin_name in list(self._registered_clients.items()):
-            try:
-                client.unregister_worker_plugin(plugin_name)
-            except Exception:
-                logger.debug("Could not unregister AXIS worker plugin %s", plugin_name, exc_info=True)
-        self._registered_clients.clear()
-        # Drop the owning Python reference to nanobind's C++ Matrix as well as
-        # its serialized copy. Keeping the matrix alive after close defeats the
-        # cleanup contract and can leave native Kokkos allocations to interpreter
-        # shutdown, when extension objects are being finalized.
+        """Release the current weights and invalidate lazy graphs that use them."""
+        if self._lease is not None:
+            self._lease.release()
+        self._reset_weights()
+
+    def _reset_weights(self) -> None:
+        self._lease = None
         self._weights_matrix = None
         self._serialized_weights = None
         self._total_weights = None
 
-    def __del__(self):
-        """Best-effort close; cleanup must never mask shutdown or prior errors."""
-        try:
-            self.close()
-        except Exception:
-            # Cleanup must not mask interpreter shutdown or an earlier exception.
-            pass
+    def _prepare_dask_weights(self, client) -> _WeightLease:
+        """Cache one generation and attach its lease to every lazy apply task."""
+        if self._lease is None:
+            weights_key = f"weights_{self._uid}"
+            total_key = f"tw_{self._uid}_sum" if self._total_weights is not None else None
+            self._lease = _WeightLease(weights_key, self._weights_matrix, self._total_weights, total_key)
 
-    def _prepare_distributed_weights(self, client, weights_key: str) -> None:
-        """Register matrix and optional skipna sums on current and future workers."""
-        weights_matrix = self._weights_matrix
-        if weights_matrix is None:
-            raise RuntimeError("Regridder must be fit before registering distributed weights.")
-        if weights_matrix.has_linear_reconstruction:
-            raise ValueError(
-                "Dask Distributed weight serialization does not support field-dependent linear reconstruction "
-                "(Conservative2ndOrder); workers would silently apply 1st-order weights. Use a local scheduler instead."
-            )
-        if self.skipna and not weights_matrix.is_csr:
-            weights_matrix.to_csr()
-            self._serialized_weights = weights_matrix.to_bytes()
-        if self._serialized_weights is None:
-            self._serialized_weights = weights_matrix.to_bytes()
-
-        total_key = f"tw_{self._uid}_sum" if self._total_weights is not None else None
-        plugin_name = f"axis-weights-{self._uid}"
-        if client not in self._registered_clients:
-            _register_weight_plugin(
-                client,
-                plugin_name,
-                weights_key,
-                self._serialized_weights,
-                total_key,
-                self._total_weights,
-            )
-            self._registered_clients[client] = plugin_name
-
-        # Explicit local schedulers used by the driver can share this process cache.
-        _setup_worker_cache(weights_key, weights_matrix)
-        if total_key is not None:
-            _setup_worker_cache(total_key, self._total_weights)
+        if client is not None:
+            if self._serialized_weights is None:
+                assert self._weights_matrix is not None
+                self._serialized_weights = self._weights_matrix.to_bytes()
+            self._lease.register(client, f"axis-weights-{self._uid}", self._serialized_weights, self._total_weights)
+        return self._lease
 
     def to_esmf(self, filename: str) -> None:
         """
@@ -368,18 +309,10 @@ class Regridder:
         if not hasattr(axis_py, "read_esmf"):
             raise RuntimeError("ESMF weight import is unavailable. AXIS was compiled without NetCDF support.")
 
-        regridder = cls.__new__(cls)
-        regridder.method = "esmf"
-        regridder.periodic = False
-        regridder.unmapped = "ignore"
-        regridder.line_type = "great_circle"
-        regridder.skipna = skipna
-        regridder.na_thres = 1.0
-        regridder.norm_type = "fracarea"
-        regridder._uid = str(uuid.uuid4())
-        regridder._registered_clients = weakref.WeakKeyDictionary()
+        regridder = cls(method="esmf", skipna=skipna)
 
         regridder._weights_matrix = axis_py.read_esmf(filename)
+        regridder._weights_matrix.to_csr()
         regridder._serialized_weights = None
 
         # Extract coordinate information and dimensions
@@ -417,53 +350,35 @@ class Regridder:
         if self._weights_matrix is None:
             raise RuntimeError("Regridder must be fit to grids before calling transform().")
 
-        res: xr.DataArray | xr.Dataset | np.ndarray
-        if isinstance(obj, (xr.Dataset, xr.DataArray)):
-            if isinstance(obj, xr.Dataset):
-                res = self._regrid_dataset(obj)
-            else:
-                res = self._regrid_dataarray(obj)
-            if keep_attrs:
-                res.attrs = {**obj.attrs, **res.attrs}
-            return res
+        if isinstance(obj, xr.Dataset):
+            return self._regrid_dataset(obj, keep_attrs=keep_attrs)
+        if isinstance(obj, xr.DataArray):
+            return self._regrid_dataarray(obj, keep_attrs=keep_attrs)
+
+        arr = np.asarray(obj)
+        dims_source: tuple[str, ...]
+        if arr.ndim == 1 and arr.size == self._weights_matrix.n_src:
+            dims_source = ("ncol",)
         else:
-            arr = np.asarray(obj)
-            original_shape = arr.shape
+            dims_source = self._dims_source
+            spatial_shape = arr.shape[-len(dims_source) :]
+            if spatial_shape != self._shape_source:
+                raise ValueError(f"Trailing dimensions {spatial_shape} must match source grid shape {self._shape_source}")
 
-            target_spatial_shape = self._shape_target
+        # Keep the floating-point result of the original single-field path.
+        single_field = arr.ndim == 1 or arr.shape == self._shape_source
+        if single_field and arr.dtype not in (np.float32, np.float64):
+            arr = arr.astype(np.float64, copy=False)
 
-            n_spatial = self._weights_matrix.n_src
-
-            # Case A: 1D flat spatial array
-            if arr.ndim == 1 and len(arr) == n_spatial:
-                res = np.array(axis_py.apply_weights(self._weights_matrix, arr))
-                if len(target_spatial_shape) > 1:
-                    return res.reshape(target_spatial_shape)
-                return res
-
-            # Case B: Standard 2D spatial grid matching source shape
-            if arr.ndim == len(self._shape_source) and arr.shape == self._shape_source:
-                res = np.array(axis_py.apply_weights(self._weights_matrix, arr.ravel()))
-                return res.reshape(target_spatial_shape)
-
-            # Case C: Multidimensional array (other_dims..., spatial_dims...)
-            n_spatial_dims = len(self._shape_source)
-            spatial_shape = original_shape[-n_spatial_dims:]
-            other_dims_shape = original_shape[:-n_spatial_dims]
-
-            assert int(np.prod(spatial_shape)) == n_spatial, (
-                f"Trailing dimensions {spatial_shape} must match source spatial size {n_spatial}"
-            )
-
-            n_other = int(np.prod(other_dims_shape)) if other_dims_shape else 1
-            flat_data = arr.reshape(n_other, n_spatial)
-            flat_data_t = np.asfortranarray(flat_data.T)
-
-            result_t = axis_py.batch_apply(self._weights_matrix, flat_data_t)
-            result = result_t.T
-
-            new_shape = other_dims_shape + target_spatial_shape
-            return result.reshape(new_shape).astype(arr.dtype, copy=False)
+        return _apply_weights_core(
+            arr,
+            self._weights_matrix,
+            dims_source,
+            self._shape_target,
+            skipna=self.skipna,
+            total_weights=self._total_weights,
+            na_thres=self.na_thres,
+        )
 
     def __call__(
         self,
@@ -475,34 +390,38 @@ class Regridder:
         """
         return self.transform(obj, keep_attrs=keep_attrs)
 
-    def _regrid_dataset(self, ds: xr.Dataset) -> xr.Dataset:
+    def _regrid_dataset(self, ds: xr.Dataset, *, keep_attrs: bool) -> xr.Dataset:
         """Remap all spatial variables inside a Dataset."""
         regridded_vars = {}
         for var in ds.data_vars:
             da = ds[var]
             if all(dim in da.dims for dim in self._dims_source):
-                regridded_vars[var] = self._regrid_dataarray(da)
+                regridded_vars[var] = self._regrid_dataarray(da, keep_attrs=keep_attrs)
             else:
                 regridded_vars[var] = da
 
-        res = xr.Dataset(regridded_vars)
+        res = xr.Dataset(regridded_vars, attrs=ds.attrs if keep_attrs else None)
         # Inherit non-spatial global coordinates
         for c in ds.coords:
             if c not in res.coords and set(ds[c].dims).intersection(set(self._dims_source)) == set():
                 res = res.assign_coords({c: ds[c]})
         return res
 
-    def _regrid_dataarray(self, da_in: xr.DataArray) -> xr.DataArray:
+    def _regrid_dataarray(self, da_in: xr.DataArray, *, keep_attrs: bool) -> xr.DataArray:
         """Remap a single DataArray, including Dask-lazy execution paths."""
         # Detect if input array is backed by Dask
         is_dask = hasattr(da_in.data, "dask")
 
         input_core_dims = list(self._dims_source)
+        spatial_shape = tuple(da_in.sizes.get(dim) for dim in input_core_dims)
+        if spatial_shape != self._shape_source:
+            raise ValueError(
+                f"Dimensions {self._dims_source} must match source grid shape {self._shape_source}; got {spatial_shape}"
+            )
         temp_output_core_dims = [f"{d}_regridded" for d in self._dims_target]
 
-        weights_arg: axis_py.Matrix | str | None = self._weights_matrix
+        weights_arg: axis_py.Matrix | _WeightLease | None = self._weights_matrix
         total_weights_arg: np.ndarray | str | None = self._total_weights
-        weights_key_arg = None
 
         if is_dask:
             _validate_core_dimension_chunks(
@@ -529,24 +448,9 @@ class Regridder:
             except ValueError:
                 client = None
 
-            weights_key_arg = f"weights_{self._uid}"
-
-            if client is not None:
-                self._prepare_distributed_weights(client, weights_key_arg)
-                weights_arg = weights_key_arg
-
-                if self._total_weights is not None:
-                    tw_key = f"tw_{self._uid}_sum"
-                    total_weights_arg = tw_key
-            else:
-                # Synchronous and threaded schedulers execute in this process and can use the local cache.
-                _setup_worker_cache(weights_key_arg, self._weights_matrix)
-                weights_arg = weights_key_arg
-
-                if self._total_weights is not None:
-                    tw_key = f"tw_{self._uid}_sum"
-                    _setup_worker_cache(tw_key, self._total_weights)
-                    total_weights_arg = tw_key
+            lease = self._prepare_dask_weights(client)
+            weights_arg = lease
+            total_weights_arg = lease.total_key
 
         # Execute parallelized map-blocks SpMV using apply_ufunc
         out = xr.apply_ufunc(
@@ -559,7 +463,6 @@ class Regridder:
                 "skipna": self.skipna,
                 "total_weights": total_weights_arg,
                 "na_thres": self.na_thres,
-                "weights_key": weights_key_arg,
             },
             input_core_dims=[input_core_dims],
             output_core_dims=[temp_output_core_dims],
@@ -585,7 +488,7 @@ class Regridder:
                 if c_dims.issubset(set(self._dims_target)):
                     target_coords[c] = self.target_grid_ds.coords[c]
         else:
-            if isinstance(self._dst_geom, (RectilinearGrid, CurvilinearGrid)):
+            if isinstance(self._dst_geom, (RectilinearGrid, GaussianGrid, CurvilinearGrid)):
                 if self._dst_geom.lons.ndim == 1:
                     target_coords["lat"] = self._dst_geom.lats
                     target_coords["lon"] = self._dst_geom.lons
@@ -596,7 +499,7 @@ class Regridder:
         if target_coords:
             out = out.assign_coords(target_coords)
         out.name = da_in.name
-        out.attrs = da_in.attrs.copy()
+        out.attrs = da_in.attrs.copy() if keep_attrs else {}
         return out
 
     def regrid_categorical(

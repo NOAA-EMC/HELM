@@ -76,7 +76,7 @@ def test_second_order_weight_block_preserves_reconstruction():
 
     target = MeshTile(1, shifted_target)
     block = _build(target, ((*source, np.arange(16)),), "conservative2nd", "dstarea")
-    assert block is not None and block[1] is not None
+    assert block is not None and axis_py.Matrix.from_bytes(block).has_linear_reconstruction
     target_nodes, target_offsets, target_indices = shifted_target()
     matrix = axis_py._generate_local_weight_block(
         axis_py.make_ugrid_mesh(*source),

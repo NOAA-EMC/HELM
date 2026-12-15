@@ -127,6 +127,13 @@ class UnstructuredMesh {
         geometry_ = geometry;
     }
 
+    /// Attach a per-cell participation mask, or clear it with an empty view.
+    void set_cell_mask(Kokkos::View<int *, MemorySpace> mask) {
+        if (mask.extent(0) != 0 && mask.extent(0) != n_cells())
+            throw std::invalid_argument("UnstructuredMesh::set_cell_mask: mask extent must be zero or match the cell count");
+        cell_mask_ = std::move(mask);
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Non-owning field_view accessors (zero-copy, layout_left)
     //

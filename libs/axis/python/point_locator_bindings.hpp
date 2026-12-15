@@ -113,7 +113,7 @@ inline nb::ndarray<nb::numpy, double> mesh_cell_centroids(const HostMesh &mesh) 
     return nb::ndarray<nb::numpy, double>(data, 2, shape, std::move(owner));
 }
 
-inline nb::dict mesh_extract_cells(const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_rows) {
+inline nb::dict mesh_extract_cells(const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> cell_rows) {
     const auto nodes = mesh.node_coords();
     const auto offsets = mesh.conn_offsets();
     const auto indices = mesh.conn_indices();
@@ -161,16 +161,28 @@ inline nb::dict mesh_extract_cells(const HostMesh &mesh, nb::ndarray<nb::numpy, 
     return result;
 }
 
-inline axis::solver::PointSetView point_set_view(nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> ids,
-                                                 nb::ndarray<nb::numpy, const double, nb::ndim<2>> coordinates,
-                                                 axis::topology::CoordinateSystem coordinate_system) {
+template <typename T>
+const T *aligned_point_data(const T *data, std::size_t size, std::vector<T> &scratch) {
+    if (!size || reinterpret_cast<std::uintptr_t>(data) % alignof(T) == 0) return data;
+    scratch.resize(size);
+    std::memcpy(scratch.data(), data, size * sizeof(T));
+    return scratch.data();
+}
+
+inline axis::solver::PointSetView point_set_view(nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> ids,
+                                                 nb::ndarray<nb::numpy, const double, nb::ndim<2>, nb::device::cpu> coordinates,
+                                                 axis::topology::CoordinateSystem coordinate_system, std::vector<axis::index_t> &id_scratch,
+                                                 std::vector<double> &coordinate_scratch) {
     if (ids.shape(0) > 1 && ids.stride(0) != 1) throw std::invalid_argument("point locator: point IDs must be contiguous");
     if (coordinates.shape(1) != 2 && coordinates.shape(1) != 3) throw std::invalid_argument("point locator: coordinates must have 2 or 3 columns");
     if (coordinates.shape(0) > 1 && coordinates.stride(0) != 1) throw std::invalid_argument("point locator: coordinates must be Fortran contiguous");
     if (coordinates.shape(0) > 0 && coordinates.stride(1) != static_cast<std::int64_t>(coordinates.shape(0)))
         throw std::invalid_argument("point locator: coordinates must be Fortran contiguous");
-    return {{ids.data(), ids.shape(0)},
-            axis::field_view<const double, 2>(coordinates.data(), coordinates.shape(0), coordinates.shape(1)),
+    const auto rows = coordinates.shape(0);
+    const auto cols = coordinates.shape(1);
+    const auto *points = aligned_point_data(coordinates.data(), python_exec::elements(rows, cols), coordinate_scratch);
+    return {{aligned_point_data(ids.data(), ids.shape(0), id_scratch), ids.shape(0)},
+            axis::field_view<const double, 2>(points, rows, cols),
             coordinate_system};
 }
 
@@ -180,20 +192,29 @@ inline void bind_point_locator(nb::module_ &m) {
     nb::class_<axis::solver::PointLocator>(m, "_PointLocator")
         .def(
             "__init__",
-            [](axis::solver::PointLocator *self, const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_ids,
+            [](axis::solver::PointLocator *self, HostMesh mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> cell_ids,
                double tolerance, std::size_t max_import_bytes, std::size_t max_message_bytes, std::size_t query_batch_size) {
                 ensure_kokkos();
                 auto options = axis::python_detail::point_options(tolerance, max_import_bytes, max_message_bytes, query_batch_size);
                 if (cell_ids.shape(0) > 1 && cell_ids.stride(0) != 1) throw std::invalid_argument("point locator: cell IDs must be contiguous");
-                new (self) axis::solver::PointLocator(mesh, {cell_ids.data(), cell_ids.shape(0)}, options);
+                nb::gil_scoped_release release;
+                std::vector<axis::index_t> scratch;
+                const auto *ids = axis::python_detail::aligned_point_data(cell_ids.data(), cell_ids.shape(0), scratch);
+                new (self) axis::solver::PointLocator(mesh, {ids, cell_ids.shape(0)}, options);
             },
             "mesh"_a, "cell_ids"_a, "tolerance"_a, "max_import_bytes"_a, "max_message_bytes"_a, "query_batch_size"_a)
         .def(
             "locate",
-            [](const axis::solver::PointLocator &locator, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> point_ids,
-               nb::ndarray<nb::numpy, const double, nb::ndim<2>> coordinates, axis::topology::CoordinateSystem coordinate_system) {
-                auto points = axis::python_detail::point_set_view(point_ids, coordinates, coordinate_system);
-                return axis::python_detail::point_results(locator.locate(points));
+            [](const axis::solver::PointLocator &locator, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> point_ids,
+               nb::ndarray<nb::numpy, const double, nb::ndim<2>, nb::device::cpu> coordinates, axis::topology::CoordinateSystem coordinate_system) {
+                auto locations = [&] {
+                    nb::gil_scoped_release release;
+                    std::vector<axis::index_t> id_scratch;
+                    std::vector<double> coordinate_scratch;
+                    return locator.locate(
+                        axis::python_detail::point_set_view(point_ids, coordinates, coordinate_system, id_scratch, coordinate_scratch));
+                }();
+                return axis::python_detail::point_results(locations);
             },
             "point_ids"_a, "coordinates"_a, "coordinate_system"_a)
         .def("bounds", [](const axis::solver::PointLocator &locator) {
@@ -210,7 +231,7 @@ inline void bind_point_locator(nb::module_ &m) {
         "mesh"_a);
     m.def(
         "_mesh_extract_cells",
-        [](const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>> cell_rows) {
+        [](const HostMesh &mesh, nb::ndarray<nb::numpy, const axis::index_t, nb::ndim<1>, nb::device::cpu> cell_rows) {
             ensure_kokkos();
             return axis::python_detail::mesh_extract_cells(mesh, cell_rows);
         },

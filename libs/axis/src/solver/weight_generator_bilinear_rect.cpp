@@ -41,7 +41,10 @@ struct BilinearRectKernel {
     double delta_lat;
     std::size_t ni;
     std::size_t nj;
+    double period;
     bool is_periodic;
+    bool reverse_lon;
+    bool reverse_lat;
 
     /// @brief Compute bilinear weights and source cell indices for a destination
     ///        point at (lon_d, lat_d).
@@ -60,10 +63,8 @@ struct BilinearRectKernel {
     bool compute_weights(double lon_d, double lat_d, std::size_t *idx, double *wts) const noexcept {
         // ── Longitude normalization for periodic grids ──
         if (is_periodic) {
-            // Normalize longitude into [lon_min, lon_min + 360) using a single
-            // floor-based operation for numerical stability with large offsets.
             double offset = lon_d - lon_min;
-            offset = offset - Kokkos::floor(offset / 360.0) * 360.0;
+            offset -= Kokkos::floor(offset / period) * period;
             lon_d = lon_min + offset;
         }
 
@@ -111,6 +112,8 @@ struct BilinearRectKernel {
         if (j >= static_cast<int>(nj) - 1) j = static_cast<int>(nj) - 2;
         if (j < 0) j = 0;  // Safety for nj == 1
 
+        const int unwrapped_i = i;
+
         // ── Boundary clamping for longitude ──
         if (!is_periodic) {
             if (i < 0) i = 0;
@@ -123,7 +126,7 @@ struct BilinearRectKernel {
 
         // ── Fractional position relative to cell center (i, j) ──
         // tx = fi - i gives fraction between cell center i and cell center i+1
-        double tx = fi - static_cast<double>(i);
+        double tx = fi - static_cast<double>(is_periodic ? unwrapped_i : i);
         double ty = fj - static_cast<double>(j);
 
         // Clamp tx, ty to [0, 1] for numerical safety at boundaries
@@ -148,6 +151,15 @@ struct BilinearRectKernel {
         int j1 = j + 1;
         if (j1 >= static_cast<int>(nj)) {
             j1 = static_cast<int>(nj) - 1;
+        }
+
+        if (reverse_lon) {
+            i = static_cast<int>(ni) - 1 - i;
+            i1 = static_cast<int>(ni) - 1 - i1;
+        }
+        if (reverse_lat) {
+            j = static_cast<int>(nj) - 1 - j;
+            j1 = static_cast<int>(nj) - 1 - j1;
         }
 
         // ── Flat source cell indices: j * ni + i ──
@@ -201,14 +213,22 @@ InterpolationMatrix<MemorySpace> generate_bilinear_rect(const topology::Unstruct
     const double delta_lon = src_grid_info.delta_lon;
     const double delta_lat = src_grid_info.delta_lat;
 
-    // ── Periodicity detection ──
-    // Source grid is periodic if its longitude span ≈ 360° within tolerance
-    const double lon_span = src_grid_info.lon_max - src_grid_info.lon_min;
-    const double period_tol = 1.0e-10 * delta_lon;
-    const bool is_periodic = std::abs(lon_span - 360.0) < period_tol;
-
-    // ── Construct the compute kernel ──
-    BilinearRectKernel kernel{lon_min, lat_min, delta_lon, delta_lat, ni, nj, is_periodic};
+    const auto seam = src_mesh.geometry_metadata().longitude_periodicity;
+    const double period = seam.period;
+    const auto cs = src_mesh.coord_system();
+    const bool spherical = cs == topology::CoordinateSystem::SphericalDeg || cs == topology::CoordinateSystem::SphericalRad;
+    const bool is_periodic = spherical && (seam.periodic || std::abs(src_grid_info.lon_max - lon_min - period) < 1.0e-10 * delta_lon);
+    const auto source_nodes = src_mesh.node_coords();
+    BilinearRectKernel kernel{lon_min,
+                              lat_min,
+                              delta_lon,
+                              delta_lat,
+                              ni,
+                              nj,
+                              period,
+                              is_periodic,
+                              source_nodes(1, 0) < source_nodes(0, 0),
+                              source_nodes(ni + 1, 1) < source_nodes(0, 1)};
 
     // ── Access destination mesh connectivity and coordinates for centroid computation ──
     const auto &offsets = dst_mesh.conn_offsets_view();
