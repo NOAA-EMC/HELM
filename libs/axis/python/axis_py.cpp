@@ -487,7 +487,7 @@ auto apply_2d(HostMatrix &matrix, Input<T, 2> src, bool nan_aware, double na_thr
     const auto s1 = src.stride(1);
     const bool left = (n_src <= 1 || s0 == 1) && (n_vars <= 1 || std::cmp_equal(s1, n_src));
     const bool right = (n_src <= 1 || std::cmp_equal(s0, n_vars)) && (n_vars <= 1 || s1 == 1);
-    const bool fortran = left || std::is_same_v<T, float>;
+    const bool fortran = left || (std::is_same_v<T, float> && !right);
     matrix.to_csr();
     if (nan_aware && matrix.has_linear_reconstruction())
         throw std::invalid_argument("NaN-aware linear reconstruction is not supported; use finite cell averages");
@@ -498,9 +498,15 @@ auto apply_2d(HostMatrix &matrix, Input<T, 2> src, bool nan_aware, double na_thr
         nb::gil_scoped_release release;
         if constexpr (std::is_same_v<T, float>) {
             std::vector<double> x(elements(n_src, n_vars)), y(count);
-            for (std::size_t v = 0; v < n_vars; ++v)
-                for (std::size_t i = 0; i < n_src; ++i) x[i + v * n_src] = src(i, v);
-            run_batch(matrix, x.data(), y.data(), Kokkos::LayoutLeft(n_src, n_vars), Kokkos::LayoutLeft(n_dst, n_vars), nan_aware, na_thres);
+            if (fortran) {
+                for (std::size_t v = 0; v < n_vars; ++v)
+                    for (std::size_t i = 0; i < n_src; ++i) x[i + v * n_src] = src(i, v);
+                run_batch(matrix, x.data(), y.data(), Kokkos::LayoutLeft(n_src, n_vars), Kokkos::LayoutLeft(n_dst, n_vars), nan_aware, na_thres);
+            } else {
+                for (std::size_t i = 0; i < n_src; ++i)
+                    for (std::size_t v = 0; v < n_vars; ++v) x[i * n_vars + v] = src(i, v);
+                run_batch(matrix, x.data(), y.data(), Kokkos::LayoutRight(n_src, n_vars), Kokkos::LayoutRight(n_dst, n_vars), nan_aware, na_thres);
+            }
             std::copy(y.begin(), y.end(), dst.get());
         } else if (left) {
             run_batch(matrix, src.data(), dst.get(), Kokkos::LayoutLeft(n_src, n_vars), Kokkos::LayoutLeft(n_dst, n_vars), nan_aware, na_thres);

@@ -539,3 +539,39 @@ def test_weights_file_rejects_out_of_range_indices(sample_grids, tmp_path, index
     path.write_bytes(blob)
     with pytest.raises(ValueError, match=rf"COO {index_kind} index"):
         axis.Regridder(source, target, weights_file=str(path))
+
+
+@pytest.mark.parametrize("grid_format", ["none", "geometry", "dict", "xarray"])
+@pytest.mark.parametrize("skipna", [False, True])
+def test_weights_file_reloads_numpy_input(sample_grids, tmp_path, grid_format, skipna):
+    source, target = sample_grids
+    reference = axis.Regridder(source, target, method="bilinear", skipna=skipna)
+    path = tmp_path / "weights.bin"
+    reference.to_file(str(path))
+
+    grids = (None, None)
+    if grid_format == "geometry":
+        grids = tuple(axis.RectilinearGrid(grid.lon.values, grid.lat.values) for grid in (source, target))
+    elif grid_format == "dict":
+        grids = tuple({"lon": grid.lon.values, "lat": grid.lat.values} for grid in (source, target))
+    elif grid_format == "xarray":
+        grids = source, target
+    loaded = axis.Regridder(*grids, weights_file=str(path), skipna=skipna)
+
+    values = np.arange(reference._weights_matrix.n_src, dtype=np.float32)
+    values[3] = np.nan
+    expected = reference.transform(values)
+    if grid_format != "xarray":
+        expected = expected.ravel()
+        assert loaded._dims_source == loaded._dims_target == ("ncol",)
+        batch = loaded.transform(np.stack((values, values)))
+        np.testing.assert_allclose(batch, np.stack((expected, expected)))
+        labeled = loaded.transform(xr.DataArray(values, dims=("ncol",)))
+        assert labeled.dims == ("ncol",)
+        np.testing.assert_allclose(labeled.values, expected)
+    np.testing.assert_allclose(loaded.transform(values), expected)
+    assert loaded._weights_matrix.is_csr
+    if skipna:
+        np.testing.assert_allclose(loaded._total_weights, reference._total_weights)
+    else:
+        assert loaded._total_weights is None

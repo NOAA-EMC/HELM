@@ -38,6 +38,12 @@ class Regridder:
 
     source_grid_ds: xr.Dataset | None
     target_grid_ds: xr.Dataset | None
+    _shape_source: tuple[int, ...]
+    _shape_target: tuple[int, ...]
+    _dims_source: tuple[str, ...]
+    _dims_target: tuple[str, ...]
+    _src_geom: Geometry | None
+    _dst_geom: Geometry | None
 
     def __init__(
         self,
@@ -94,17 +100,24 @@ class Regridder:
             self._weights_matrix = axis_py.Matrix.from_bytes(self._serialized_weights)
             self._weights_matrix.to_csr()
 
-            if ds_in is not None and ds_out is not None:
-                self._src_geom = ds_in if isinstance(ds_in, Geometry) else None
-                self._dst_geom = ds_out if isinstance(ds_out, Geometry) else None
-                from .grid import _get_mesh_info
+            self._shape_source = (self._weights_matrix.n_src,)
+            self._dims_source = ("ncol",)
+            self._shape_target = (self._weights_matrix.n_dst,)
+            self._dims_target = ("ncol",)
+            self._is_unstructured_src = True
+            self.source_grid_ds = None
+            self.target_grid_ds = None
+            self._src_geom = None
+            self._dst_geom = None
 
-                if isinstance(ds_in, (xr.Dataset, xr.DataArray)):
-                    _, _, self._shape_source, self._dims_source, self._is_unstructured_src = _get_mesh_info(ds_in)
-                    self.source_grid_ds = ds_in
-                if isinstance(ds_out, (xr.Dataset, xr.DataArray)):
-                    _, _, self._shape_target, self._dims_target, _ = _get_mesh_info(ds_out)
-                    self.target_grid_ds = ds_out
+            if isinstance(ds_in, (xr.Dataset, xr.DataArray)):
+                _, _, self._shape_source, self._dims_source, self._is_unstructured_src = _get_mesh_info(ds_in)
+                self.source_grid_ds = ds_in
+            if isinstance(ds_out, (xr.Dataset, xr.DataArray)):
+                _, _, self._shape_target, self._dims_target, _ = _get_mesh_info(ds_out)
+                self.target_grid_ds = ds_out
+            if self.skipna:
+                self._total_weights = axis_py.apply_weights(self._weights_matrix, np.ones(self._weights_matrix.n_src))
         else:
             if ds_in is not None and ds_out is not None:
                 self.fit(ds_in, ds_out, src_mask=src_mask, dst_mask=dst_mask)

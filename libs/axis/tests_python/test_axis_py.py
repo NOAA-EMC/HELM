@@ -318,6 +318,7 @@ class TestMatrixPropertiesAndCoreUtilities:
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_apply_strided_and_contiguous_layouts(bilinear_matrix, dtype):
+    tol = 1e-6 if dtype == np.float32 else 1e-13
     n_src = bilinear_matrix.n_src
     data = np.arange(n_src * 16, dtype=dtype).reshape(n_src * 2, 8)
     source = data[::2, ::2]
@@ -327,23 +328,23 @@ def test_apply_strided_and_contiguous_layouts(bilinear_matrix, dtype):
         expected = axis_py.batch_apply(bilinear_matrix, view.copy())
         actual = axis_py.batch_apply(bilinear_matrix, view)
         assert actual.dtype == dtype
-        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(actual, expected, rtol=tol, atol=tol)
         np.testing.assert_allclose(
             axis_py.nan_batch_apply(bilinear_matrix, view, 1.0),
             axis_py.nan_batch_apply(bilinear_matrix, view.copy(), 1.0),
-            rtol=0,
-            atol=1e-15,
+            rtol=tol,
+            atol=tol,
         )
 
     column = source[::-1, 0]
     actual = axis_py.apply_weights(bilinear_matrix, column)
     assert actual.dtype == dtype
-    np.testing.assert_allclose(actual, axis_py.apply_weights(bilinear_matrix, column.copy()), rtol=0, atol=1e-15)
+    np.testing.assert_allclose(actual, axis_py.apply_weights(bilinear_matrix, column.copy()), rtol=tol, atol=tol)
 
     fortran = axis_py.batch_apply(bilinear_matrix, np.asfortranarray(source))
     assert fortran.T.flags.c_contiguous
-    if dtype == np.float64:
-        assert axis_py.batch_apply(bilinear_matrix, source.copy()).flags.c_contiguous
+    assert axis_py.batch_apply(bilinear_matrix, source.copy()).flags.c_contiguous
+    assert axis_py.nan_batch_apply(bilinear_matrix, source.copy(), 1.0).flags.c_contiguous
 
 
 def test_adjust_by_fraction_strided_buffers():

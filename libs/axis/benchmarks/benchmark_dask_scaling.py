@@ -40,12 +40,12 @@ from distributed import Client, LocalCluster, wait
 def native_extension_id() -> str:
     """Provenance identifier for the loaded extension, without workstation paths."""
     path = Path(axis.axis_py.__file__).resolve()
+    parts = path.parts
+    if "site-packages" in parts:
+        return Path(*parts[parts.index("site-packages") :]).as_posix()
     try:
         return path.relative_to(Path(__file__).resolve().parents[3]).as_posix()
     except ValueError:
-        parts = path.parts
-        if "site-packages" in parts:
-            return "site-packages/" + "/".join(parts[parts.index("site-packages") + 1 :])
         return path.name
 
 
@@ -301,6 +301,7 @@ def main() -> None:
         "methodology": {
             "method": "bilinear",
             "execution": "single-node Dask Distributed with process workers",
+            "threads_per_worker": args.threads_per_worker,
             "source_shape": [args.source_ny, args.source_nx],
             "target_shape": [max(4, args.source_ny // 2), max(8, args.source_nx // 2)],
             "horizontal_core_chunks": "each complete source spatial dimension per task",
