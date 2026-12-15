@@ -365,3 +365,57 @@ def test_check_conservation_strides_and_extents(bilinear_matrix):
     )
     with pytest.raises(ValueError, match="dimensions"):
         axis_py.check_conservation(bilinear_matrix, source[:-1], destination)
+
+
+def test_scrip_bounds_weld_seam_poles_and_strip_closed_ring():
+    lons = np.array([[350.0, 360.0, 360.0, 350.0, 350.0], [0.0, 10.0, 10.0, 0.0, 360.0]])
+    lats = np.tile([0.0, 0.0, 10.0, 10.0, 0.0], (2, 1))
+    result = axis_py.parse_scrip_bounds(lats, lons)
+    assert len(result["node_lon"]) == 6
+    np.testing.assert_array_equal(result["conn_offsets"], [0, 4, 8])
+    first, second = result["conn_indices"].reshape(2, 4)
+    np.testing.assert_array_equal(first[[1, 2]], second[[0, 3]])
+
+    lons = np.array([[0.0, 30.0, 30.0, 0.0], [30.0, 60.0, 60.0, 30.0]])
+    lats = np.tile([80.0, 80.0, 90.0, 90.0], (2, 1))
+    result = axis_py.parse_scrip_bounds(lats, lons)
+    np.testing.assert_array_equal(result["conn_offsets"], [0, 3, 6])
+    assert np.count_nonzero(result["node_lat"] == 90.0) == 1
+
+
+def test_generate_weights_rejects_unknown_config(small_src_mesh, small_dst_mesh):
+    with pytest.raises(ValueError, match="Unknown RegridConfig key: 'bogus_key'"):
+        axis_py.generate_weights(small_src_mesh, small_dst_mesh, {"method": "bilinear", "bogus_key": 1})
+
+
+def test_masked_destinations_survive_nearest_wet_extrapolation():
+    source = axis_py.make_regular_mesh(4, 4, 0.0, -20.0, 5.0, 5.0)
+    target = axis_py.make_regular_mesh(4, 4, 0.0, -20.0, 5.0, 5.0)
+    source_mask = np.zeros(source.n_cells, dtype=np.int32)
+    source_mask[-1] = 1
+    target_mask = np.ones(target.n_cells, dtype=np.int32)
+    target_mask[0] = 0
+    source.set_cell_mask(source_mask)
+    target.set_cell_mask(target_mask)
+    snapshot = target.cell_mask
+    weights = axis_py.generate_weights(source, target, {"method": "nearest", "extrap_method": "nearest_wet", "unmapped": "error"})
+    actual = axis_py.apply_weights(weights, np.ones(source.n_cells))
+    np.testing.assert_array_equal(actual, target_mask)
+    target.set_cell_mask()
+    assert not target.cell_mask.size
+    np.testing.assert_array_equal(snapshot, target_mask)
+
+
+def test_periodic_bilinear_uses_descending_source_cells_across_seam():
+    source = axis.RectilinearGrid(np.array([315.0, 225.0, 135.0, 45.0]), np.array([-45.0, 45.0]), longitude_periodic=True)
+    target = axis.RectilinearGrid(np.array([0.0, 90.0]), np.array([-45.0, 45.0]))
+    values = np.tile([3.0, 2.0, 1.0, 0.0], (2, 1))
+    result = axis.Regridder(source, target, method="bilinear").transform(values)
+    np.testing.assert_allclose(result, [[1.5, 0.5], [1.5, 0.5]], atol=1e-13)
+
+
+def test_periodic_single_column_has_full_longitude_area():
+    source = axis.RectilinearGrid(np.array([0.0]), np.array([-45.0, 45.0]), longitude_periodic=True)
+    target = axis.RectilinearGrid(np.array([45.0, 135.0, 225.0, 315.0]), np.array([-45.0, 45.0]), longitude_periodic=True)
+    result = axis.Regridder(source, target, method="conservative", norm_type="dstarea").transform(np.ones((2, 1)))
+    np.testing.assert_allclose(result, 1.0, atol=1e-13)

@@ -2237,17 +2237,19 @@ InterpolationMatrix<MemorySpace> coastal_renormalize_and_extrapolate(const topol
                                                                      InterpolationMatrix<MemorySpace> matrix, const RegridConfig &config) {
     if (matrix.has_linear_reconstruction()) return matrix;
 
-    // If source mesh does not have a cell mask View, return original matrix
-    if (src_mesh.cell_mask_view().extent(0) == 0) {
-        return matrix;
-    }
+    const auto src_mask = src_mesh.cell_mask_view();
+    const auto dst_mask = dst_mesh.cell_mask_view();
+    const bool has_src_mask = src_mask.extent(0) != 0;
+    const bool has_dst_mask = dst_mask.extent(0) != 0;
+    if (!has_src_mask && !has_dst_mask) return matrix;
 
     const std::size_t n_src = matrix.n_src();
     const std::size_t n_dst = matrix.n_dst();
     const std::size_t nnz = matrix.nnz();
 
-    auto mask = src_mesh.cell_mask_view();
-    auto h_mask = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), mask);
+    auto h_mask = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, src_mask);
+    auto h_dst_mask = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, dst_mask);
+    const auto active = [&](index_t j, index_t i) { return (!has_src_mask || h_mask(i) != 0) && (!has_dst_mask || h_dst_mask(j) != 0); };
 
     auto rows = matrix.factor_row_view();
     auto cols = matrix.factor_col_view();
@@ -2272,7 +2274,7 @@ InterpolationMatrix<MemorySpace> coastal_renormalize_and_extrapolate(const topol
         index_t i = h_cols(k);
         double w = h_vals(k);
 
-        if (h_mask(i) > 0) {
+        if (active(j, i)) {
             row_sums[j] += w;
         }
     }
@@ -2282,14 +2284,14 @@ InterpolationMatrix<MemorySpace> coastal_renormalize_and_extrapolate(const topol
         index_t i = h_cols(k);
         double w = h_vals(k);
 
-        if (h_mask(i) > 0) {
+        if (active(j, i) && w != 0.0) {
             double s = row_sums[j];
             // Conservative weights already encode DstArea or FracArea. Coastal
             // row renormalization would turn diluted DstArea values into covered
             // averages and break conservation, even with an all-wet mask.
             const bool conservative =
                 config.method == InterpolationMethod::Conservative1stOrder || config.method == InterpolationMethod::Conservative2ndOrder;
-            if (!conservative && s > 0.0 && s < 1.0) {
+            if (has_src_mask && !conservative && s > 0.0 && s < 1.0) {
                 w /= s;
             }
             u_rows.push_back(j);
@@ -2303,7 +2305,7 @@ InterpolationMatrix<MemorySpace> coastal_renormalize_and_extrapolate(const topol
         row_has_weights[static_cast<std::size_t>(r)] = true;
     }
 
-    if (config.extrap_method == ExtrapolationAction::NearestWet) {
+    if (has_src_mask && config.extrap_method == ExtrapolationAction::NearestWet) {
         // Build ArborX BoundingVolumeHierarchy over unmasked ("wet") source cell centroids
         using Point2 = ArborX::Point<2>;
         Kokkos::View<double *, Kokkos::HostSpace> src_cx, src_cy;
@@ -2332,7 +2334,7 @@ InterpolationMatrix<MemorySpace> coastal_renormalize_and_extrapolate(const topol
 
             std::vector<std::size_t> dry_rows;
             for (std::size_t j = 0; j < n_dst; ++j) {
-                if (!row_has_weights[j]) {
+                if (!row_has_weights[j] && (!has_dst_mask || h_dst_mask(j) != 0)) {
                     dry_rows.push_back(j);
                 }
             }
@@ -2360,9 +2362,17 @@ InterpolationMatrix<MemorySpace> coastal_renormalize_and_extrapolate(const topol
                         u_rows.push_back(static_cast<index_t>(j));
                         u_cols.push_back(static_cast<index_t>(src_idx));
                         u_vals.push_back(1.0);
+                        row_has_weights[j] = true;
                     }
                 }
             }
+        }
+    }
+
+    if (config.unmapped == UnmappedAction::Error) {
+        for (std::size_t j = 0; j < n_dst; ++j) {
+            if (!row_has_weights[j] && (!has_dst_mask || h_dst_mask(j) != 0))
+                throw std::runtime_error("WeightGenerator::generate: unmapped destination cell " + std::to_string(j));
         }
     }
 
@@ -2498,22 +2508,25 @@ InterpolationMatrix<MemorySpace> WeightGenerator::generate(const topology::Unstr
         }
     }
 
+    auto generation_config = config;
+    // Masked rows and rows covered by wet extrapolation are resolved after stencil generation.
+    if (src_mesh.cell_mask_view().extent(0) || dst_mesh.cell_mask_view().extent(0)) generation_config.unmapped = UnmappedAction::Ignore;
     InterpolationMatrix<MemorySpace> raw_matrix;
     switch (config.method) {
         case InterpolationMethod::Bilinear:
-            raw_matrix = generate_bilinear(src_mesh, dst_mesh, config);
+            raw_matrix = generate_bilinear(src_mesh, dst_mesh, generation_config);
             break;
         case InterpolationMethod::NearestNeighbor:
-            raw_matrix = generate_nearest(src_mesh, dst_mesh, config);
+            raw_matrix = generate_nearest(src_mesh, dst_mesh, generation_config);
             break;
         case InterpolationMethod::Bicubic:
-            raw_matrix = generate_bicubic(src_mesh, dst_mesh, config);
+            raw_matrix = generate_bicubic(src_mesh, dst_mesh, generation_config);
             break;
         case InterpolationMethod::Patch:
-            raw_matrix = generate_patch(src_mesh, dst_mesh, config);
+            raw_matrix = generate_patch(src_mesh, dst_mesh, generation_config);
             break;
         case InterpolationMethod::Conservative1stOrder:
-            raw_matrix = generate_conservative(src_mesh, dst_mesh, config);
+            raw_matrix = generate_conservative(src_mesh, dst_mesh, generation_config);
             break;
         case InterpolationMethod::Conservative2ndOrder:
             raw_matrix = generate_conservative_2nd_order(src_mesh, dst_mesh, config);
@@ -2554,10 +2567,25 @@ InterpolationMatrix<MemorySpace> generate_nearest_rect(const topology::Unstructu
     const double dst_dlon = dst_reg.delta_lon;
     const double dst_dlat = dst_reg.delta_lat;
 
+    const auto src_nodes = src_mesh.node_coords();
+    const auto dst_nodes = dst_mesh.node_coords();
+    const bool reverse_src_lon = src_nodes(1, 0) < src_nodes(0, 0);
+    const bool reverse_src_lat = src_nodes(src_ni + 1, 1) < src_nodes(0, 1);
+    const bool reverse_dst_lon = dst_nodes(1, 0) < dst_nodes(0, 0);
+    const bool reverse_dst_lat = dst_nodes(dst_ni + 1, 1) < dst_nodes(0, 1);
+    const index_t dst_nj = dst_reg.nj;
+    const auto seam = src_mesh.geometry_metadata().longitude_periodicity;
+    const double period = seam.period;
+    const auto cs = src_mesh.coord_system();
+    const bool spherical = cs == topology::CoordinateSystem::SphericalDeg || cs == topology::CoordinateSystem::SphericalRad;
+    const bool periodic = spherical && (seam.periodic || std::abs(src_reg.lon_max - src_lon_start - period) < 1.0e-10 * src_dlon);
+
     Kokkos::parallel_for(
         "generate_nearest_rect", Kokkos::RangePolicy<ExecutionSpace>(0, n_dst), KOKKOS_LAMBDA(const std::size_t j) {
             index_t d_i = j % dst_ni;
             index_t d_j = j / dst_ni;
+            if (reverse_dst_lon) d_i = dst_ni - 1 - d_i;
+            if (reverse_dst_lat) d_j = dst_nj - 1 - d_j;
 
             // RegularGridInfo stores cell-boundary minima. Nearest-neighbor
             // selection is between cell centers, so offset both grids by half
@@ -2567,17 +2595,18 @@ InterpolationMatrix<MemorySpace> generate_nearest_rect(const topology::Unstructu
             const double src_lon_center_start = src_lon_start + 0.5 * src_dlon;
             const double src_lat_center_start = src_lat_start + 0.5 * src_dlat;
 
-            // Safe, periodic longitude shift mapping to standard [0, 360) space
             double relative_lon = lon - src_lon_center_start;
-            while (relative_lon < 0.0) relative_lon += 360.0;
-            while (relative_lon >= 360.0) relative_lon -= 360.0;
-
-            // Rounding to nearest source coordinate index
+            if (periodic) {
+                relative_lon -= Kokkos::floor(relative_lon / period) * period;
+            } else if (spherical) {
+                const double midpoint = 0.5 * static_cast<double>(src_ni - 1) * src_dlon;
+                relative_lon -= Kokkos::round((relative_lon - midpoint) / period) * period;
+            }
             index_t s_i = static_cast<index_t>(Kokkos::round(relative_lon / src_dlon));
-
-            // Wrap longitude periodically
-            s_i = s_i % src_ni;
-            if (s_i < 0) s_i += src_ni;
+            if (periodic)
+                s_i %= src_ni;
+            else
+                s_i = Kokkos::clamp(s_i, index_t{0}, src_ni - 1);
 
             index_t s_j = static_cast<index_t>(Kokkos::round((lat - src_lat_center_start) / src_dlat));
 
@@ -2585,6 +2614,8 @@ InterpolationMatrix<MemorySpace> generate_nearest_rect(const topology::Unstructu
             if (s_j < 0) s_j = 0;
             if (s_j >= src_nj) s_j = src_nj - 1;
 
+            if (reverse_src_lon) s_i = src_ni - 1 - s_i;
+            if (reverse_src_lat) s_j = src_nj - 1 - s_j;
             index_t src_idx = s_j * src_ni + s_i;
 
             factor_list(j) = 1.0;

@@ -43,6 +43,15 @@ InterpolationMatrix<MemorySpace> generate_bilinear_rect_nonuniform(const topolog
         unique_center_lats[j] = 0.5 * (unique_lats(j) + unique_lats(j + 1));
     }
 
+    const auto seam = src_mesh.geometry_metadata().longitude_periodicity;
+    const double period = seam.period;
+    const auto cs = src_mesh.coord_system();
+    const bool spherical = cs == topology::CoordinateSystem::SphericalDeg || cs == topology::CoordinateSystem::SphericalRad;
+    const bool periodic = spherical && (seam.periodic || std::abs(unique_lons(ni) - unique_lons(0) - period) < 1.0e-10 * period);
+    const auto source_nodes = src_mesh.node_coords();
+    const bool reverse_lon = source_nodes(1, 0) < source_nodes(0, 0);
+    const bool reverse_lat = source_nodes(ni + 1, 1) < source_nodes(0, 1);
+
     // Retrieve destination centroids
     const auto &offsets = dst_mesh.conn_offsets_view();
     const auto &indices = dst_mesh.conn_indices_view();
@@ -71,35 +80,36 @@ InterpolationMatrix<MemorySpace> generate_bilinear_rect_nonuniform(const topolog
         double lon_d = lon_sum / static_cast<double>(n_verts);
         double lat_d = lat_sum / static_cast<double>(n_verts);
 
-        // Perform 1D binary search to locate left/bottom cell centers
-        auto lon_it = std::upper_bound(unique_center_lons.begin(), unique_center_lons.end(), lon_d);
-        auto lat_it = std::upper_bound(unique_center_lats.begin(), unique_center_lats.end(), lat_d);
+        if (periodic) {
+            const double offset = lon_d - unique_center_lons.front();
+            lon_d = unique_center_lons.front() + offset - std::floor(offset / period) * period;
+        }
 
-        int i = static_cast<int>(std::distance(unique_center_lons.begin(), lon_it)) - 1;
-        int j = static_cast<int>(std::distance(unique_center_lats.begin(), lat_it)) - 1;
+        auto lower_center = [](const auto &centers, double position) {
+            return std::distance(centers.begin(), std::upper_bound(centers.begin(), centers.end(), position)) - 1;
+        };
+        const auto last_i = static_cast<std::ptrdiff_t>(ni - 1);
+        const auto last_j = static_cast<std::ptrdiff_t>(nj - 1);
+        auto i = std::clamp(lower_center(unique_center_lons, lon_d), std::ptrdiff_t{0}, periodic ? last_i : std::max(std::ptrdiff_t{0}, last_i - 1));
+        auto j = std::clamp(lower_center(unique_center_lats, lat_d), std::ptrdiff_t{0}, std::max(std::ptrdiff_t{0}, last_j - 1));
+        const bool wraps = periodic && i == last_i;
+        auto i1 = wraps ? 0 : std::min(i + 1, last_i);
+        auto j1 = std::min(j + 1, last_j);
+        const double x0 = unique_center_lons[i];
+        const double x1 = unique_center_lons[i1] + (wraps ? period : 0.0);
+        const double y0 = unique_center_lats[j];
+        const double y1 = unique_center_lats[j1];
+        const double tx = x0 == x1 ? 0.0 : std::clamp((lon_d - x0) / (x1 - x0), 0.0, 1.0);
+        const double ty = y0 == y1 ? 0.0 : std::clamp((lat_d - y0) / (y1 - y0), 0.0, 1.0);
 
-        // Clamp i and j to ensure stencil indices [i, i+1] and [j, j+1] are perfectly safe & within bounds
-        if (i < 0) i = 0;
-        if (i >= static_cast<int>(ni) - 1) i = static_cast<int>(ni) - 2;
-        if (i < 0) i = 0;  // Safety for ni == 1
-
-        if (j < 0) j = 0;
-        if (j >= static_cast<int>(nj) - 1) j = static_cast<int>(nj) - 2;
-        if (j < 0) j = 0;  // Safety for nj == 1
-
-        double x0 = unique_center_lons[i];
-        double x1 = unique_center_lons[i + 1];
-        double y0 = unique_center_lats[j];
-        double y1 = unique_center_lats[j + 1];
-
-        double tx = (lon_d - x0) / (x1 - x0);
-        double ty = (lat_d - y0) / (y1 - y0);
-
-        tx = std::max(0.0, std::min(1.0, tx));
-        ty = std::max(0.0, std::min(1.0, ty));
-
-        int i1 = i + 1;
-        int j1 = j + 1;
+        if (reverse_lon) {
+            i = last_i - i;
+            i1 = last_i - i1;
+        }
+        if (reverse_lat) {
+            j = last_j - j;
+            j1 = last_j - j1;
+        }
 
         std::size_t src_idx[4] = {
             static_cast<std::size_t>(j) * ni + static_cast<std::size_t>(i), static_cast<std::size_t>(j) * ni + static_cast<std::size_t>(i1),

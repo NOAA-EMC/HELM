@@ -575,3 +575,56 @@ def test_weights_file_reloads_numpy_input(sample_grids, tmp_path, grid_format, s
         np.testing.assert_allclose(loaded._total_weights, reference._total_weights)
     else:
         assert loaded._total_weights is None
+
+
+def test_scalar_options_validate_and_accept_nearest_neighbor_alias(sample_grids):
+    source, target = sample_grids
+    values = np.arange(source.sizes["lat"] * source.sizes["lon"], dtype=float)
+    expected = axis.Regridder(source, target, method="nearest")(values)
+    result = axis.Regridder(source, target, method="nearest_neighbor", norm_type="FRACAREA", unmapped="IGNORE")(values)
+    np.testing.assert_array_equal(result, expected)
+
+    with pytest.raises(ValueError, match="norm_type"):
+        axis.Regridder(source, target, norm_type="invalid")
+    with pytest.raises(ValueError, match="unmapped action"):
+        axis.Regridder(source, target, unmapped="invalid")
+
+
+def test_geometry_shapes_use_gaussian_axes_and_multiface_cells():
+    gaussian = axis.GaussianGrid(np.arange(0.0, 360.0, 90.0), np.rad2deg(np.arcsin(np.polynomial.legendre.leggauss(3)[0])))
+    values = xr.DataArray(np.ones((3, 4)), dims=("lat", "lon"))
+    regridder = axis.Regridder(gaussian, gaussian, method="nearest")
+    result = regridder(values)
+    assert result.dims == ("lat", "lon")
+    np.testing.assert_array_equal(result.lat, gaussian.lats)
+    np.testing.assert_array_equal(result.lon, gaussian.lons)
+    with pytest.raises(ValueError, match="source grid shape"):
+        regridder(np.ones((4, 3)))
+
+    faces = [
+        {"ni": 1, "nj": 1, "node_coords": np.array([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=float)},
+        {"ni": 1, "nj": 1, "node_coords": np.array([[1, 0], [2, 0], [1, 1], [2, 1]], dtype=float)},
+    ]
+    connections = [{"face_a": 0, "edge_a": "east", "face_b": 1, "edge_b": "west", "reversed": False}]
+    multiface = axis.MultiFaceGrid(faces, connections)
+    regridder = axis.Regridder(multiface, multiface, method="nearest")
+    np.testing.assert_array_equal(regridder(np.array([[1.0, 2.0], [3.0, 4.0]])), [[1.0, 2.0], [3.0, 4.0]])
+
+
+@pytest.mark.parametrize("pre_fitted", [False, True])
+def test_xarray_accessor_forward_keep_attrs(sample_grids, pre_fitted):
+    source, target = sample_grids
+    field = xr.DataArray(
+        np.ones((source.sizes["lat"], source.sizes["lon"])), dims=("lat", "lon"), coords=source.coords, attrs={"units": "K"}
+    )
+    ds = field.to_dataset(name="air_temperature").assign_attrs(title="Example")
+    target_arg = axis.Regridder(source, target) if pre_fitted else target
+    assert field.axis.to(target_arg).attrs == field.attrs
+    assert field.axis.to(target_arg, keep_attrs=False).attrs == {}
+    assert ds.axis.to(target_arg).attrs == ds.attrs
+    result = ds.axis.to(target_arg, keep_attrs=False)
+    assert result.attrs == {}
+    assert result.air_temperature.attrs == {}
+    if pre_fitted:
+        with pytest.raises(TypeError, match="method"):
+            field.axis.to(target_arg, method="nearest")

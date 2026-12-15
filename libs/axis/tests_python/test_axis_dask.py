@@ -138,3 +138,69 @@ def test_vertical_regrid_rejects_split_level_core_dimension():
         VerticalRegridder().interpolate(field, source_levels, target_levels)
 
     assert "lev" in str(error.value)
+
+
+@pytest.mark.parametrize("use_accessor", [False, True])
+def test_lazy_graph_keeps_weights_alive_and_releases_cache(dask_regrid_case, use_accessor):
+    import gc
+
+    from axis.core import _WORKER_CACHE
+
+    source, target, field = dask_regrid_case
+    baseline = set(_WORKER_CACHE)
+    if use_accessor:
+        result = field.axis.to(target, skipna=True)
+    else:
+        regridder = axis.Regridder(source, target, skipna=True)
+        result = regridder(field)
+        del regridder
+
+    gc.collect()
+    generation_keys = set(_WORKER_CACHE) - baseline
+    assert len(generation_keys) == 2
+    np.testing.assert_allclose(result.compute(scheduler="threads"), 1.0)
+    del result
+    gc.collect()
+    assert generation_keys.isdisjoint(_WORKER_CACHE)
+
+
+def test_lazy_graph_keeps_its_original_generation_after_refit(dask_regrid_case):
+    source, target, field = dask_regrid_case
+    regridder = axis.Regridder(source, target)
+    first = regridder(field)
+    regridder.fit(source, source)
+    second = regridder(field)
+
+    assert first.compute(scheduler="synchronous").shape == (2, 7, 12)
+    assert second.compute(scheduler="synchronous").shape == (2, 5, 8)
+
+
+def test_close_invalidates_current_lazy_graph_and_releases_cache(dask_regrid_case):
+    from axis.core import _WORKER_CACHE
+
+    source, target, field = dask_regrid_case
+    regridder = axis.Regridder(source, target, skipna=True)
+    result = regridder(field)
+    weights_key = regridder._lease.weights_key
+    total_key = regridder._lease.total_key
+
+    regridder.close()
+    regridder.close()
+    assert regridder._weights_matrix is None
+    assert weights_key not in _WORKER_CACHE
+    assert total_key not in _WORKER_CACHE
+    with pytest.raises(RuntimeError, match="unavailable in this process"):
+        result.compute(scheduler="synchronous")
+
+
+def test_weight_lease_pickle_contains_only_the_cache_key():
+    import pickle
+
+    from axis.core import _WeightLease
+
+    lease = _WeightLease("weights_roundtrip_test", lambda: None, None, None)
+    try:
+        worker_token = pickle.loads(pickle.dumps(lease))
+        assert vars(worker_token) == {"weights_key": lease.weights_key}
+    finally:
+        lease.release()

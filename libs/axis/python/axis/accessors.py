@@ -19,12 +19,15 @@ class RegridDataArrayAccessor:
         """
         Regrid the DataArray to a target grid or using a pre-computed Regridder.
         """
+        keep_attrs = kwargs.pop("keep_attrs", True)
         if isinstance(target_grid, Regridder):
-            return cast(xr.DataArray, target_grid(self._obj))
+            if kwargs:
+                raise TypeError(f"Unexpected options for a fitted Regridder: {', '.join(kwargs)}")
+            return cast(xr.DataArray, target_grid(self._obj, keep_attrs=keep_attrs))
 
         source_ds = self._obj.to_dataset(name="_tmp_data")
         regridder = Regridder(source_ds, target_grid, **kwargs)
-        return cast(xr.DataArray, regridder(self._obj))
+        return cast(xr.DataArray, regridder(self._obj, keep_attrs=keep_attrs))
 
     def get_regridder(self, target_grid: xr.Dataset, **kwargs: Any) -> Regridder:
         """
@@ -47,11 +50,14 @@ class RegridDatasetAccessor:
         """
         Regrid the Dataset to a target grid or using a pre-computed Regridder.
         """
+        keep_attrs = kwargs.pop("keep_attrs", True)
         if isinstance(target_grid, Regridder):
-            return cast(xr.Dataset, target_grid(self._obj))
+            if kwargs:
+                raise TypeError(f"Unexpected options for a fitted Regridder: {', '.join(kwargs)}")
+            return cast(xr.Dataset, target_grid(self._obj, keep_attrs=keep_attrs))
 
         regridder = Regridder(self._obj, target_grid, **kwargs)
-        return cast(xr.Dataset, regridder(self._obj))
+        return cast(xr.Dataset, regridder(self._obj, keep_attrs=keep_attrs))
 
     def get_regridder(self, target_grid: xr.Dataset, **kwargs: Any) -> Regridder:
         """

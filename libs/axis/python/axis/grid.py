@@ -7,43 +7,15 @@ layouts, and CSR unstructured meshes into the engine's internal
 ``axis_py.Mesh``, plus the xarray auto-detection helpers used by ``Grid``.
 """
 
-from typing import NamedTuple
+import re
+from collections.abc import Hashable, Iterable, Iterator
 
 import numpy as np
 import xarray as xr
 
 from . import axis_py
 
-
-class ScripMeshInfo(NamedTuple):
-    """Parsed SCRIP mesh nodes and connectivity arrays."""
-
-    node_lon: np.ndarray
-    node_lat: np.ndarray
-    conn_offsets: np.ndarray
-    conn_indices: np.ndarray
-
-
-# Unstructured spatial dimension tags commonly used in climate datasets
-UNSTRUCTURED_DIMS = {
-    "ncol",
-    "grid_size",
-    "nCells",
-    "nVertices",
-    "nNodes",
-    "nFaces",
-    "nEdges",
-    "n_node",
-    "n_face",
-    "n_edge",
-    "n_cells",
-    "n_vertices",
-    "node",
-    "face",
-    "vertex",
-    "cell",
-    "n_pts",
-}
+_CRS_ATTRIBUTES = ("crs_wkt", "spatial_ref", "proj4", "proj_string", "proj4text")
 
 
 def _get_non_spatial_dims(ds: xr.Dataset) -> set[str]:
@@ -75,170 +47,359 @@ def _get_non_spatial_dims(ds: xr.Dataset) -> set[str]:
 
 
 def _find_coord(ds: xr.Dataset, name: str) -> xr.DataArray | None:
-    """Find a coordinate array based on standard_name, axis, or name heuristics."""
-    for c in ds.coords:
-        da = ds[c]
-        if da.attrs.get("standard_name") == name:
-            return da
-        if name == "latitude" and da.attrs.get("axis") == "Y":
-            return da
-        if name == "longitude" and da.attrs.get("axis") == "X":
-            return da
+    """Prefer a geographic standard name or directional degree units."""
+    suffix = (
+        ("degrees_north", "degree_north", "degrees_n", "degree_n")
+        if name == "latitude"
+        else (
+            "degrees_east",
+            "degree_east",
+            "degrees_e",
+            "degree_e",
+        )
+    )
+    for var in ds.variables:
+        coord = ds[var]
+        if coord.attrs.get("standard_name") == name or str(coord.attrs.get("units", "")).lower() in suffix:
+            return coord
+    return None
+
+
+def _grid_mappings(ds: xr.Dataset) -> Iterator[tuple[dict, Iterable[Hashable]]]:
+    """Yield grid mappings and their coordinate names in CF reference order."""
+    referenced = set()
+    for var in ds.variables:
+        mapping = ds[var].attrs.get("grid_mapping", ds[var].encoding.get("grid_mapping", ""))
+        tokens = str(mapping).split()
+        if len(tokens) == 1 and not tokens[0].endswith(":"):
+            name = tokens[0]
+            if name in ds:
+                referenced.add(name)
+                yield ds[name].attrs, ()
+            continue
+        start = 0
+        while start < len(tokens):
+            name = tokens[start].removesuffix(":")
+            end = start + 1
+            while end < len(tokens) and not tokens[end].endswith(":"):
+                end += 1
+            if tokens[start].endswith(":") and name in ds:
+                referenced.add(name)
+                yield ds[name].attrs, tokens[start + 1 : end]
+            start = end
+
+    for var in ds.variables if not referenced else ():
+        attrs = ds[var].attrs
+        if any(key in attrs for key in ("grid_mapping_name", *_CRS_ATTRIBUTES)):
+            yield attrs, ()
+    yield ds.attrs, ()
+
+
+def _projected_axis(ds: xr.Dataset, names: Iterable[Hashable], axis: str) -> xr.DataArray | None:
+    standard_names = {f"projection_{axis}_coordinate", f"projection_{axis}_angular_coordinate"}
+    candidates = []
+    for name in names:
+        if name not in ds:
+            continue
+        var = ds[name]
+        if var.ndim not in (1, 2):
+            continue
+        standard = var.attrs.get("standard_name")
+        units = str(var.attrs.get("units", "")).lower()
+        if standard in {"latitude", "longitude", "grid_latitude", "grid_longitude"} or "degree" in units:
+            continue
+        if standard in standard_names:
+            return var
+        if str(var.attrs.get("axis", "")).upper() == axis.upper() or str(name).lower() in {axis, axis + "c"}:
+            candidates.append(var)
+    return candidates[0] if candidates else None
+
+
+def _cf_projection(attrs: dict, axis_units: tuple[float, float]) -> str | None:
+    """Translate CF projected mapping parameters into a source CRS for PROJ."""
+    name = attrs.get("grid_mapping_name")
+    if name in {"latitude_longitude", "rotated_latitude_longitude"}:
+        return None
+
+    for key in _CRS_ATTRIBUTES:
+        definition = attrs.get(key)
+        if isinstance(definition, str) and definition.strip():
+            definition = definition.strip()
+            if definition.upper().startswith(("GEOGCS[", "GEOGCRS[", "GEOGRAPHICCRS[", "GEODCRS[")) or re.search(
+                r"\+proj=(?:longlat|latlong|lonlat|latlon)(?:\s|$)", definition
+            ):
+                return None
+            return definition
+
+    names = {
+        "lambert_conformal_conic": "lcc",
+        "stereographic": "stere",
+        "polar_stereographic": "stere",
+        "mercator": "merc",
+        "albers_conical_equal_area": "aea",
+        "lambert_azimuthal_equal_area": "laea",
+        "geostationary": "geos",
+        "transverse_mercator": "tmerc",
+    }
+    if name not in names:
+        return None
+
+    params: dict[str, str | float] = {"proj": names[name], "units": "m", "type": "crs"}
+    origins = {
+        "latitude_of_projection_origin": "lat_0",
+        "longitude_of_projection_origin": "lon_0",
+        "longitude_of_central_meridian": "lon_0",
+        "straight_vertical_longitude_from_pole": "lon_0",
+        "scale_factor_at_projection_origin": "k_0",
+        "scale_factor_at_central_meridian": "k_0",
+        "perspective_point_height": "h",
+        "longitude_of_prime_meridian": "pm",
+    }
+    for cf_name, proj_name in origins.items():
+        if cf_name in attrs:
+            params[proj_name] = float(attrs[cf_name])
+    if "false_easting" in attrs:
+        params["x_0"] = float(attrs["false_easting"]) * axis_units[0]
+    if "false_northing" in attrs:
+        params["y_0"] = float(attrs["false_northing"]) * axis_units[1]
+
+    if "standard_parallel" in attrs:
+        parallels = np.atleast_1d(attrs["standard_parallel"])
+        if name in {"lambert_conformal_conic", "albers_conical_equal_area"}:
+            params["lat_1"] = float(parallels[0])
+            params["lat_2"] = float(parallels[-1])
+        elif name in {"mercator", "polar_stereographic", "stereographic"}:
+            params["lat_ts"] = float(parallels[0])
+
+    if name == "geostationary":
+        sweep = attrs.get("sweep_angle_axis")
+        if sweep is None:
+            sweep = {"x": "y", "y": "x"}.get(attrs.get("fixed_angle_axis", ""), "y")
+        if sweep not in {"x", "y"}:
+            raise ValueError("geostationary sweep_angle_axis must be x or y")
+        params["sweep"] = sweep
+
+    if "earth_radius" in attrs:
+        params["R"] = float(attrs["earth_radius"])
+    elif "semi_major_axis" in attrs:
+        params["a"] = float(attrs["semi_major_axis"])
+        if "semi_minor_axis" in attrs:
+            params["b"] = float(attrs["semi_minor_axis"])
+        elif attrs.get("inverse_flattening", 0):
+            params["rf"] = float(attrs["inverse_flattening"])
+        else:
+            params["b"] = params["a"]
+    else:
+        params["datum"] = "WGS84"
+
+    return " ".join(f"+{key}={value}" for key, value in params.items())
+
+
+def _find_projected_grid(ds: xr.Dataset) -> tuple[xr.DataArray, xr.DataArray, str, dict] | None:
+    for attrs, names in _grid_mappings(ds):
+        candidates = names or ds.variables
+        x = _projected_axis(ds, candidates, "x")
+        y = _projected_axis(ds, candidates, "y")
+        if x is None or y is None:
+            continue
+        unit_scales = tuple(_axis_meters_per_unit(coord, attrs) for coord in (x, y))
+        definition = _cf_projection(attrs, (unit_scales[0], unit_scales[1]))
+        if definition is None:
+            continue
+        if x.ndim == y.ndim == 1 and x.dims != y.dims:
+            return x, y, definition, attrs
+        if x.ndim == y.ndim == 2 and set(x.dims) == set(y.dims):
+            return x, y.transpose(*x.dims), definition, attrs
+    return None
+
+
+_METERS_PER_UNIT = {
+    "m": 1.0,
+    "meter": 1.0,
+    "metre": 1.0,
+    "meters": 1.0,
+    "metres": 1.0,
+    "km": 1000.0,
+    "kilometer": 1000.0,
+    "kilometre": 1000.0,
+    "kilometers": 1000.0,
+    "kilometres": 1000.0,
+    "ft": 0.3048,
+    "us-ft": 1200.0 / 3937.0,
+}
+
+
+def _axis_meters_per_unit(coord: xr.DataArray, attrs: dict) -> float:
+    units = str(coord.attrs.get("units", "")).strip().lower()
+    if units in {"rad", "radian", "radians", "microradian", "microradians", "urad"} and "perspective_point_height" in attrs:
+        height = float(attrs["perspective_point_height"])
+        return height * (1e-6 if units in {"microradian", "microradians", "urad"} else 1.0)
+    return _METERS_PER_UNIT.get(units, 1.0)
+
+
+def _projected_unit_scale(coord: xr.DataArray, definition: str, attrs: dict) -> float:
+    units = str(coord.attrs.get("units", "")).strip().lower()
+    if not units:
+        return 1.0
+    if units in {"rad", "radian", "radians", "microradian", "microradians", "urad"}:
+        if "perspective_point_height" not in attrs and "+proj=geos" in definition:
+            match = re.search(r"\+h=([^\s]+)", definition)
+            if match:
+                attrs = {"perspective_point_height": float(match[1])}
+        if "perspective_point_height" not in attrs:
+            raise ValueError(f"angular projected coordinate {coord.name!r} requires perspective_point_height")
+    elif units not in _METERS_PER_UNIT:
+        raise ValueError(f"unsupported projected units {units!r} on coordinate {coord.name!r}")
+    crs_units = re.search(r"\+units=([^\s]+)", definition)
+    to_meter = re.search(r"\+to_meter=([^\s]+)", definition)
+    wkt_units = re.findall(r'(?:LENGTHUNIT|\bUNIT)\s*\[\s*"[^"]+"\s*,\s*([\d.eE+-]+)', definition, re.IGNORECASE)
+    if to_meter:
+        crs_scale = float(to_meter[1])
+    elif crs_units:
+        crs_scale = _METERS_PER_UNIT[crs_units[1]]
+    else:
+        crs_scale = float(wkt_units[-1]) if wkt_units else 1.0
+    return _axis_meters_per_unit(coord, attrs) / crs_scale
+
+
+def _ugrid_variables(ds: xr.Dataset) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray, str] | None:
+    for var in ds.variables:
+        attrs = ds[var].attrs
+        if attrs.get("cf_role") != "mesh_topology":
+            continue
+        coords = attrs.get("node_coordinates", "").split()
+        if len(coords) != 2 or any(coord not in ds for coord in coords):
+            raise ValueError(f"UGRID topology {var!r} requires two node_coordinates")
+        lon, lat = (ds[coord] for coord in coords)
+        if (
+            lon.attrs.get("standard_name") == "latitude"
+            or str(lon.attrs.get("units", "")).endswith(("_north", "_N", "_n"))
+            or (lat.attrs.get("standard_name") == "longitude")
+        ):
+            lon, lat = lat, lon
+        conn_name = attrs.get("face_node_connectivity")
+        if conn_name not in ds:
+            raise ValueError(f"UGRID topology {var!r} requires face_node_connectivity")
+        connectivity = ds[conn_name]
+        if connectivity.ndim == 1:
+            if connectivity.size % 3:
+                raise ValueError("Flat UGRID triangle connectivity length must be divisible by three")
+            face_dim = attrs.get("face_dimension", "ncol")
+            faces = connectivity.size // 3
+            if face_dim in ds.sizes and ds.sizes[face_dim] != faces:
+                raise ValueError("UGRID face_dimension does not match the number of triangles")
+            triangles = xr.DataArray(
+                connectivity.data.reshape(faces, 3),
+                dims=(face_dim, "_axis_triangle_vertex"),
+                attrs=connectivity.attrs,
+            )
+            triangles.encoding = connectivity.encoding
+            return lon, lat, triangles, face_dim
+        if connectivity.ndim != 2:
+            raise ValueError("UGRID face_node_connectivity must be flat triangles or a two-dimensional face array")
+        face_dim = attrs.get("face_dimension", connectivity.dims[0])
+        if face_dim not in connectivity.dims:
+            raise ValueError("UGRID face_dimension must index face_node_connectivity")
+        return lon, lat, connectivity.transpose(face_dim, ...), face_dim
     return None
 
 
 def _get_mesh_info(
-    ds: xr.Dataset,
+    ds: xr.Dataset | xr.DataArray,
     method: str | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray, tuple[int, ...], tuple[str, ...], bool]:
     """Detect grid type and extract coordinate DataArrays and dimensions."""
-    non_spatial_dims = _get_non_spatial_dims(ds)
+    if isinstance(ds, xr.DataArray):
+        ds = ds.to_dataset(name="_axis_data")
+    ugrid = _ugrid_variables(ds)
+    if ugrid is not None:
+        node_lon, node_lat, connectivity, face_dim = ugrid
+        return node_lon, node_lat, (connectivity.sizes[face_dim],), (face_dim,), True
 
-    lat = None
-    lon = None
+    projected = _find_projected_grid(ds)
+    if projected is not None:
+        x, y, _, _ = projected
+        if x.ndim == 1:
+            return x, y, (y.size, x.size), (str(y.dims[0]), str(x.dims[0])), False
+        return x, y, x.shape, tuple(map(str, x.dims)), False
 
-    # CF search priority
     lat = _find_coord(ds, "latitude")
     if lat is None:
-        for v in ["lat", "latCell", "lat_face", "lat_node", "latitude"]:
-            if v in ds:
-                lat = ds[v]
-                break
-
+        lat = next((ds[v] for v in ("lat", "latCell", "lat_face", "lat_node", "latitude", "grid_center_lat") if v in ds), None)
     if lat is None:
         raise KeyError("Could not find latitude coordinates in dataset.")
 
-    lon_name = str(lat.name).replace("lat", "lon").replace("LAT", "LON").replace("latitude", "longitude")
-    if lon_name in ds:
-        lon = ds[lon_name]
-    else:
-        lon = _find_coord(ds, "longitude")
-
+    lon_name = str(lat.name).replace("lat", "lon").replace("LAT", "LON")
+    lon = ds[lon_name] if lon_name in ds else _find_coord(ds, "longitude")
     if lon is None:
-        for v in ["lon", "lonCell", "lon_face", "lon_node", "longitude"]:
-            if v in ds:
-                lon = ds[v]
-                break
-
+        lon = next((ds[v] for v in ("lon", "lonCell", "lon_face", "lon_node", "longitude", "grid_center_lon") if v in ds), None)
     if lon is None:
         raise KeyError("Could not find matching longitude coordinates.")
 
-    # Drop non-spatial dimensions if present
-    lat_isel = {d: 0 for d in non_spatial_dims if d in lat.dims}
-    lon_isel = {d: 0 for d in non_spatial_dims if d in lon.dims}
-    if lat_isel:
-        lat = lat.isel(lat_isel, drop=True)
-    if lon_isel:
-        lon = lon.isel(lon_isel, drop=True)
+    # Retain arbitrary horizontal dimension names, including tile and face axes.
+    non_spatial_names = {"time", "times", "member", "ensemble", "realization", "level", "lev", "depth", "height", "pressure"}
+    non_spatial_dims = {
+        dim
+        for dim in (*lat.dims, *lon.dims)
+        if str(dim).lower() in non_spatial_names or (dim in ds.coords and ds[dim].attrs.get("axis") in {"T", "Z"})
+    }
+    lat_isel = dict.fromkeys(non_spatial_dims.intersection(lat.dims), 0)
+    lon_isel = dict.fromkeys(non_spatial_dims.intersection(lon.dims), 0)
+    lat = lat.isel(lat_isel, drop=True)
+    lon = lon.isel(lon_isel, drop=True)
 
-    # Detect if unstructured
-    is_unstructured = False
-    if "mesh" in lat.attrs and "location" in lat.attrs:
-        is_unstructured = True
-    elif any(d in lat.dims for d in UNSTRUCTURED_DIMS):
-        is_unstructured = True
-    else:
-        for var in ds.variables:
-            if ds[var].attrs.get("cf_role") == "mesh_topology":
-                is_unstructured = True
-                break
-
-    if not is_unstructured:
-        if lat.ndim == 3:
-            is_unstructured = True
-        elif lat.ndim == 2:
-            # If 2D curvilinear with NO lambert conformal conic mapping, treat as unstructured quad mesh
-            has_lcc = False
-            for var in ds.variables:
-                if ds[var].attrs.get("grid_mapping_name") == "lambert_conformal_conic":
-                    has_lcc = True
-                    break
-            if not has_lcc:
-                is_unstructured = True
-
-    if is_unstructured:
-        return lon, lat, lat.shape, tuple(str(d) for d in lat.dims), True
-    else:
-        # Structured grid: both latitude and longitude are spatial dimensions!
-        if lat.ndim == 1:
-            # Regular grid with 1D lat and 1D lon.
-            # Return full 2D spatial dims and shape
-            dims = (str(lat.name), str(lon.name))
-            shape = (len(lat), len(lon))
-            return lon, lat, shape, dims, False
-        else:
-            # Curvilinear grid with 2D lat and 2D lon
-            return lon, lat, lat.shape, tuple(str(d) for d in lat.dims), False
+    if lat.ndim == lon.ndim == 1 and lat.dims != lon.dims:
+        return lon, lat, (lat.size, lon.size), (str(lat.dims[0]), str(lon.dims[0])), False
+    if set(lat.dims) == set(lon.dims):
+        lon = lon.transpose(*lat.dims)
+    return lon, lat, lat.shape, tuple(map(str, lat.dims)), True
 
 
-def _try_bounds_curvilinear_mesh(ds: xr.Dataset, lat: xr.DataArray, lon: xr.DataArray) -> "axis_py.Mesh | None":
-    """Build a quad/polygon mesh from explicit CF ``bounds`` variables on 2-D coords.
+def _geographic_values(coord: xr.DataArray, units: str = "") -> np.ndarray:
+    values = np.asarray(coord.values, dtype=np.float64)
+    return np.degrees(values) if str(coord.attrs.get("units", units)).lower() in {"radian", "radians", "rad"} else values
 
-    Returns None when the dataset has no resolvable 2-D bounds arrays, so the
-    caller can fall back to synthesizing corners from centers.
-    """
-    lat_b_name = lat.attrs.get("bounds")
-    lon_b_name = lon.attrs.get("bounds")
-    if not lat_b_name or not lon_b_name:
+
+def _mesh_from_cell_bounds(lat: np.ndarray, lon: np.ndarray, mask: np.ndarray | None = None) -> axis_py.Mesh:
+    res = axis_py.parse_scrip_bounds(lat, lon)
+    node_lon = res["node_lon"]
+    if np.any(lon < 0.0) and not np.any(lon > 180.0):
+        node_lon = (node_lon + 180.0) % 360.0 - 180.0
+    coords = np.asfortranarray(np.column_stack([node_lon, res["node_lat"]]))
+    return axis_py.make_ugrid_mesh(coords, res["conn_offsets"], res["conn_indices"], mask)
+
+
+def _bounds_var(ds: xr.Dataset, coord: xr.DataArray, candidates: tuple[str, ...]) -> xr.DataArray | None:
+    names = (coord.attrs.get("bounds"), coord.encoding.get("bounds"), *candidates)
+    for name in names:
+        if name in ds:
+            bounds = ds[name]
+            selected_dims = set(ds[coord.name].dims) - set(coord.dims)
+            bounds = bounds.isel(dict.fromkeys(selected_dims.intersection(bounds.dims), 0), drop=True)
+            corner_dims = [dim for dim in bounds.dims if dim not in coord.dims]
+            if len(corner_dims) == 1 and set(coord.dims) <= set(bounds.dims):
+                return bounds.transpose(*coord.dims, corner_dims[0])
+    return None
+
+
+def _try_cell_bounds_mesh(ds: xr.Dataset, lat: xr.DataArray, lon: xr.DataArray) -> axis_py.Mesh | None:
+    lb = _bounds_var(ds, lat, ("lat_bnds", "grid_corner_lat"))
+    ob = _bounds_var(ds, lon, ("lon_bnds", "grid_corner_lon"))
+    if lb is None or ob is None:
         return None
-    if lat_b_name not in ds or lon_b_name not in ds:
-        return None
-
-    lb = np.asarray(ds[lat_b_name].values, dtype=np.float64)
-    ob = np.asarray(ds[lon_b_name].values, dtype=np.float64)
-    if lb.ndim != 3 or ob.ndim != 3 or lb.shape != ob.shape:
-        return None
-    if lb.shape[0] != lat.shape[0] or lb.shape[1] != lon.shape[1]:
-        return None
-    nv = lb.shape[2]
-    if nv < 3:
-        return None
-
-    # Drop a repeated closing vertex (ring stored with first == last).
-    wrap_dup = np.all(lb[:, :, 0] == lb[:, :, -1]) and np.all(ob[:, :, 0] == ob[:, :, -1])
-    if wrap_dup:
-        lb, ob = lb[:, :, :-1], ob[:, :, :-1]
-        nv -= 1
-        if nv < 3:
-            return None
-
-    interior_dup = np.any((lb[:, :, 1:] == lb[:, :, :-1]) & (ob[:, :, 1:] == ob[:, :, :-1]))
-    if not interior_dup:
-        node_coords = np.asfortranarray(np.column_stack([ob.ravel(), lb.ravel()]))
-        n_cells = lat.size
-        conn_offsets = np.arange(0, n_cells * nv + 1, nv, dtype=np.int64)
-        conn_indices = np.arange(n_cells * nv, dtype=np.int64)
-        return axis_py.make_ugrid_mesh(node_coords, conn_offsets, conn_indices)
-
-    # Per-cell filter of repeated padded corners (SCRIP-style padding).
-    node_lons: list[float] = []
-    node_lats: list[float] = []
-    conn_offsets_list = [0]
-    for c in range(lb.shape[0] * lb.shape[1]):
-        lats_c = lb.reshape(-1, nv)[c]
-        lons_c = ob.reshape(-1, nv)[c]
-        prev = None
-        n_here = 0
-        for vi in range(nv):
-            if prev is not None and lats_c[vi] == prev[0] and lons_c[vi] == prev[1]:
-                continue
-            prev = (lats_c[vi], lons_c[vi])
-            node_lats.append(lats_c[vi])
-            node_lons.append(lons_c[vi])
-            n_here += 1
-        if n_here < 3:
-            return None  # malformed bounds: fall back to synthesis
-        conn_offsets_list.append(len(node_lons))
-
-    node_coords = np.asfortranarray(np.column_stack([np.array(node_lons), np.array(node_lats)]))
-    return axis_py.make_ugrid_mesh(
-        node_coords, np.array(conn_offsets_list, dtype=np.int64), np.arange(len(node_lons), dtype=np.int64)
-    )
+    if lb.shape != ob.shape or lb.shape[:-1] != lat.shape or lat.shape != lon.shape or lb.shape[-1] < 3:
+        raise ValueError("latitude and longitude bounds must supply matching polygon corners for each cell")
+    mask = None
+    if "grid_imask" in ds and set(ds["grid_imask"].dims) == set(lat.dims):
+        mask = np.asarray(ds["grid_imask"].transpose(*lat.dims).values, dtype=np.int32).ravel()
+    lat_values = _geographic_values(lb, lat.attrs.get("units", "")).reshape(-1, lb.shape[-1])
+    lon_values = _geographic_values(ob, lon.attrs.get("units", "")).reshape(-1, ob.shape[-1])
+    return _mesh_from_cell_bounds(lat_values, lon_values, mask)
 
 
 def _synthesize_curvilinear_corners(lon: np.ndarray, lat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Synthesize (ny+1, nx+1) corner coordinates from (ny, nx) cell centers via fast 2D slicing."""
-    ny, nx = lon.shape
+    lon = np.degrees(np.unwrap(np.unwrap(np.radians(lon), axis=1), axis=0))
     pad_lon = np.pad(lon, 1, mode="edge")
     pad_lat = np.pad(lat, 1, mode="edge")
 
@@ -262,8 +423,10 @@ def _rectilinear_cell_edges(centers: np.ndarray, clamp: tuple[float, float] | No
     cell area would go negative).
     """
     c = np.asarray(centers, dtype=np.float64)
+    if c.ndim != 1 or not c.size:
+        raise ValueError("cell centers must be a non-empty one-dimensional array")
     n = c.size
-    if n < 2:
+    if n == 1:
         lo, hi = c[0] - 0.5, c[0] + 0.5
         if clamp is not None:
             lo, hi = max(clamp[0], lo), min(clamp[1], hi)
@@ -277,14 +440,45 @@ def _rectilinear_cell_edges(centers: np.ndarray, clamp: tuple[float, float] | No
     return edges
 
 
-def _make_regular_mesh_from_centers(lons: np.ndarray, lats: np.ndarray) -> "axis_py.Mesh":
-    """Build a rectilinear mesh from centers using native extrapolated bounds."""
-    lon_edges = _rectilinear_cell_edges(lons)
+def _longitude_direction(lons: np.ndarray, period: float) -> bool:
+    """Infer the orientation of a longitude axis across coordinate wrapping."""
+    steps = np.diff(lons, axis=-1)
+    steps = np.where(steps > period / 2, steps - period, steps)
+    steps = np.where(steps < -period / 2, steps + period, steps)
+    return steps.size == 0 or bool(np.median(steps) >= 0.0)
+
+
+def _longitude_centers_and_edges(lons: np.ndarray, periodic: bool, period: float) -> tuple[np.ndarray, np.ndarray]:
+    lons = np.asarray(lons, dtype=np.float64)
+    if lons.ndim != 1 or not lons.size:
+        raise ValueError("longitude centers must be a non-empty one-dimensional array")
+    if not np.isfinite(period) or period <= 0:
+        raise ValueError("longitude period must be finite and positive")
+    lons = np.unwrap(lons, period=period)
+    edges = _rectilinear_cell_edges(lons)
+    if periodic:
+        oriented_period = period if lons[-1] >= lons[0] else -period
+        edges[0] = (lons[0] + lons[-1] - oriented_period) / 2
+        edges[-1] = edges[0] + oriented_period
+    return lons, edges
+
+
+def _make_regular_mesh_from_centers(
+    lons: np.ndarray,
+    lats: np.ndarray,
+    *,
+    periodic: bool = False,
+    longitude_period: float = 360.0,
+) -> axis_py.Mesh:
+    """Build a rectilinear mesh using midpoint and oriented seam edges."""
+    lons, lon_edges = _longitude_centers_and_edges(lons, periodic, longitude_period)
     lat_edges = _rectilinear_cell_edges(lats, clamp=(-90.0, 90.0))
     return _structured_mesh_from_centers(
         lons,
         lats,
         policy=axis_py.CornerPolicy.RectilinearMidpoint,
+        longitude_periodic=periodic,
+        longitude_period=longitude_period,
         rectilinear_bounds=(lon_edges, lat_edges),
     )
 
@@ -310,7 +504,11 @@ def _structured_mesh_from_centers(
         raise ValueError("center coordinates must be matching 2-D arrays or 1-D rectilinear axes")
     ny, nx = lon_grid.shape
     grid = axis_py.StructuredGrid(nx, ny, lon_grid.ravel(), lat_grid.ravel(), axis_py.CoordinateSystem.SphericalDeg)
-    seam = axis_py.LongitudePeriodicity(longitude_periodic, longitude_period, True)
+    seam = axis_py.LongitudePeriodicity(
+        longitude_periodic,
+        longitude_period,
+        _longitude_direction(lon_values, longitude_period),
+    )
     if rectilinear_bounds is not None:
         grid.set_rectilinear_bounds(rectilinear_bounds[0], rectilinear_bounds[1])
     if gaussian_weights is not None:
@@ -367,258 +565,185 @@ def _triangulate_mpas_mesh(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.n
     return node_lon, node_lat, element_conn.astype(np.int64)
 
 
-def _parse_scrip_bounds(ds: xr.Dataset) -> ScripMeshInfo:
-    """Parse unstructured SCRIP-style cell centers and 2D bounds into general polygon nodes/connectivity offsets/indices."""
-    # Find longitude/latitude coordinates
-    lat = None
-    for v in ["lat", "latCell", "latitude"]:
-        if v in ds:
-            lat = ds[v]
-            break
-    if lat is None:
-        raise KeyError("Could not find latitude coordinates in dataset.")
-
-    lon_name = str(lat.name).replace("lat", "lon").replace("LAT", "LON").replace("latitude", "longitude")
-    if lon_name in ds:
-        lon = ds[lon_name]
-    else:
-        for v in ["lon", "lonCell", "longitude"]:
-            if v in ds:
-                lon = ds[v]
-                break
-    if lon is None:
-        raise KeyError("Could not find longitude coordinates.")
-
-    lat_bnds_name = lat.attrs.get("bounds", "lat_bnds")
-    lon_bnds_name = lon.attrs.get("bounds", "lon_bnds")
-
-    lat_bnds = np.asarray(ds[lat_bnds_name].values, dtype=np.float64)
-    lon_bnds = np.asarray(ds[lon_bnds_name].values, dtype=np.float64)
-
-    res = axis_py.parse_scrip_bounds(lat_bnds, lon_bnds)
-    return ScripMeshInfo(res["node_lon"], res["node_lat"], res["conn_offsets"], res["conn_indices"])
-
-
-def _get_ugrid_info(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Extract standard UGRID mesh connectivity and node coordinates."""
-    mesh_var = None
-    for var in ds.variables:
-        if ds[var].attrs.get("cf_role") == "mesh_topology":
-            mesh_var = var
-            break
-
-    if mesh_var is None:
+def _get_ugrid_info(ds: xr.Dataset) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract geographic nodes and variable-arity face connectivity as CSR."""
+    variables = _ugrid_variables(ds)
+    if variables is None:
         raise KeyError("Could not find CF UGRID mesh_topology variable.")
+    lon, lat, face_conn, _ = variables
+    if lon.ndim != 1 or lon.dims != lat.dims:
+        raise ValueError("UGRID node longitude and latitude must share one dimension")
+    raw = np.asarray(face_conn.values)
+    valid = ~np.isnan(raw)
+    for metadata in (face_conn.attrs, face_conn.encoding):
+        for key in ("_FillValue", "missing_value"):
+            if key in metadata and metadata[key] is not None:
+                valid &= ~np.isin(raw, np.atleast_1d(metadata[key]))
+    start = face_conn.attrs.get("start_index", 0)
+    if start not in (0, 1):
+        raise ValueError("UGRID start_index must be 0 or 1")
+    indices = raw[valid]
+    if np.any(indices < start) or np.any(indices >= lon.size + start) or np.any(indices != np.trunc(indices)):
+        raise ValueError("UGRID face_node_connectivity has an invalid node index")
+    arity = np.count_nonzero(valid, axis=1)
+    if np.any(arity < 3):
+        raise ValueError("UGRID faces require at least three valid nodes")
+    offsets = np.zeros(face_conn.shape[0] + 1, dtype=np.int64)
+    np.cumsum(arity, out=offsets[1:])
+    return _geographic_values(lon), _geographic_values(lat), offsets, indices.astype(np.int64) - start
 
-    attrs = ds[mesh_var].attrs
-    node_coords_names = attrs.get("node_coordinates", "").split()
-    face_conn_name = attrs.get("face_node_connectivity", "")
 
-    node_lon = ds[node_coords_names[0]].values
-    node_lat = ds[node_coords_names[1]].values
-    face_conn = ds[face_conn_name].values
+def _tile_bounds(ds: xr.Dataset, lat: xr.DataArray, lon: xr.DataArray) -> axis_py.Mesh:
+    ntiles, ny, nx = lat.shape
+    x = ds.get("x")
+    y = ds.get("y")
+    x_values = y_values = None
+    if x is not None and y is not None and x.shape == y.shape:
+        x_values, y_values = _geographic_values(x), _geographic_values(y)
+    lon_values, lat_values = _geographic_values(lon), _geographic_values(lat)
 
-    # Adjust for 1-based indexing in some UGRID files
-    start_index = ds[face_conn_name].attrs.get("start_index", 0)
-    if start_index == 1:
-        face_conn = face_conn - 1
+    def cell_corners(values):
+        return np.stack([values[:-1, :-1], values[:-1, 1:], values[1:, 1:], values[1:, :-1]], axis=-1).reshape(-1, 4)
 
-    return node_lon, node_lat, face_conn.astype(np.int64).flatten()
-
-
-def create_axis_mesh(ds: xr.Dataset, method: str | None = None) -> axis_py.Mesh:
-    """Adapt xarray/CF metadata to the native C++ mesh constructors.
-
-    This layer handles Python-specific dataset discovery and dimension selection;
-    geometry construction, corner policies, triangulation, and mesh assembly are
-    delegated to the AXIS C++ bindings.
-    """
-    lon, lat, shape, dims, is_unstructured = _get_mesh_info(ds, method)
-
-    if is_unstructured:
-        # 1. MPAS (Arbitrary polygonal cells)
-        if "verticesOnCell" in ds and "latVertex" in ds:
-            # Check if method is cell-centered (nearest/conservative/conservative2nd)
-            cell_centered = (method is not None) and (method.lower() in ["nearest", "conservative", "conservative2nd"])
-
-            # Normalize and wrap coordinates
-            v_lat = ds["latVertex"]
-            v_lon = ds["lonVertex"]
-            non_spatial_dims = _get_non_spatial_dims(ds)
-            isel_lat = {d: 0 for d in non_spatial_dims if d in v_lat.dims}
-            if isel_lat:
-                v_lat = v_lat.isel(isel_lat, drop=True)
-            isel_lon = {d: 0 for d in non_spatial_dims if d in v_lon.dims}
-            if isel_lon:
-                v_lon = v_lon.isel(isel_lon, drop=True)
-
-            node_lat = v_lat.values
-            node_lon = v_lon.values
-            if not np.any(np.abs(node_lat) > 2.0 * np.pi):
-                node_lat = np.degrees(node_lat)
-                node_lon = np.degrees(node_lon)
-            node_lon = np.mod(node_lon, 360.0)
-            node_coords = np.asfortranarray(np.column_stack([node_lon, node_lat]))
-
-            if cell_centered:
-                # Raw polygonal MPAS mesh directly (no triangulation!)
-                v_conn = ds["verticesOnCell"]
-                isel_conn = {d: 0 for d in non_spatial_dims if d in v_conn.dims}
-                if isel_conn:
-                    v_conn = v_conn.isel(isel_conn, drop=True)
-
-                conn_raw = v_conn.values
-                n_edges = ds["nEdgesOnCell"].values if "nEdgesOnCell" in ds else np.full(conn_raw.shape[0], conn_raw.shape[1])
-
-                n_cells, max_edges = conn_raw.shape
-                mpas_conn_offsets = np.zeros(n_cells + 1, dtype=np.int64)
-                mpas_conn_index_list: list[int] = []
-                cell_mask = np.ones(n_cells, dtype=np.int32)
-                for cell, raw_arity in enumerate(n_edges):
-                    arity = int(raw_arity)
-                    if arity < 0 or arity > max_edges:
-                        raise ValueError(f"MPAS cell {cell} has invalid nEdgesOnCell={arity}")
-                    if arity < 3:
-                        # Keep source-field indexing stable while marking
-                        # inactive/empty cells explicitly. The repeated-node
-                        # placeholder is never used by remapping because its
-                        # mask is zero.
-                        if node_coords.shape[0] == 0:
-                            raise ValueError("cannot represent masked MPAS cells without any mesh vertices")
-                        mpas_conn_index_list.extend([0, 0, 0])
-                        cell_mask[cell] = 0
-                    else:
-                        mpas_conn_index_list.extend((conn_raw[cell, :arity] - 1).astype(np.int64).tolist())
-                    mpas_conn_offsets[cell + 1] = len(mpas_conn_index_list)
-
-                mpas_conn_indices = np.asarray(mpas_conn_index_list, dtype=np.int64)
-                return axis_py.make_ugrid_mesh(node_coords, mpas_conn_offsets, mpas_conn_indices, cell_mask)
-            else:
-                # Triangulated MPAS (for bilinear/bicubic/patch) - C++ accelerated
-                v_conn = ds["verticesOnCell"]
-                isel_conn = {d: 0 for d in non_spatial_dims if d in v_conn.dims}
-                if isel_conn:
-                    v_conn = v_conn.isel(isel_conn, drop=True)
-
-                conn_raw = v_conn.values.astype(np.int64)
-                n_edges = (
-                    ds["nEdgesOnCell"].values.astype(np.int64)
-                    if "nEdgesOnCell" in ds
-                    else np.full(conn_raw.shape[0], conn_raw.shape[1], dtype=np.int64)
-                )
-
-                tri_res = axis_py.triangulate_poly_cells(node_coords, conn_raw, n_edges)
-                tri_conn_offsets = tri_res["conn_offsets"]
-                tri_conn_indices = tri_res["conn_indices"]
-                return axis_py.make_ugrid_mesh(node_coords, tri_conn_offsets, tri_conn_indices)
-        # 2. SCRIP 2D Bounds format
-        elif "lat_bnds" in ds or any("bounds" in ds[v].attrs for v in ds.variables if v in ["lat", "lon"]):
-            node_lon, node_lat, scrip_conn_offsets, scrip_conn_indices = _parse_scrip_bounds(ds)
-            node_coords = np.asfortranarray(np.column_stack([node_lon, node_lat]))
-            return axis_py.make_ugrid_mesh(node_coords, scrip_conn_offsets, scrip_conn_indices)
-        # 3. Curvilinear (2D) or Cubed-Sphere (3D) coordinate arrays fallback
-        elif lat.ndim in [2, 3]:
-            if lat.ndim == 2:
-                # Prefer explicit CF cell bounds when the 2-D coordinate
-                # variables carry a `bounds` attribute: the true corners are
-                # exact, while synthesizing corners from centers shrinks
-                # boundary cells by half a cell (same bug family as the
-                # 1-D center-as-corner issue fixed in
-                # _make_regular_mesh_from_centers).
-                mesh = _try_bounds_curvilinear_mesh(ds, lat, lon)
-                if mesh is not None:
-                    return mesh
-                # 2D Curvilinear grid
-                ni, nj = lon.shape[1], lon.shape[0]
-                cx = lon.values.ravel()
-                cy = lat.values.ravel()
-                grid = axis_py.StructuredGrid(ni, nj, cx, cy, axis_py.CoordinateSystem.SphericalDeg)
-                return grid.to_unstructured(axis_py.CornerPolicy.CurvilinearApproximate, axis_py.LongitudePeriodicity())
-            else:
-                # 3D Cubed-Sphere grid (ntiles, ny, nx)
-                ntiles, ny, nx = lon.shape
-                node_coords_list = []
-                conn_indices_list = []
-                node_offset = 0
-
-                # Check if dataset contains supergrid corner variables (e.g. x and y of shape (2*ny+1, 2*nx+1))
-                has_supergrid_xy = "x" in ds and "y" in ds and ds["x"].ndim == 2 and ds["x"].shape == (2 * ny + 1, 2 * nx + 1)
-
-                for t in range(ntiles):
-                    if has_supergrid_xy:
-                        clon_t = ds["x"].values[0::2, 0::2]
-                        clat_t = ds["y"].values[0::2, 0::2]
-                    else:
-                        clon_t, clat_t = _synthesize_curvilinear_corners(lon[t].values, lat[t].values)
-
-                    coords_t = np.column_stack([clon_t.ravel(), clat_t.ravel()])
-                    node_coords_list.append(coords_t)
-
-                    ni, nj = nx, ny
-                    nip1 = ni + 1
-                    i_grid, j_grid = np.meshgrid(np.arange(ni), np.arange(nj))
-                    bl = (i_grid + j_grid * nip1 + node_offset).ravel()
-                    br = ((i_grid + 1) + j_grid * nip1 + node_offset).ravel()
-                    tr = ((i_grid + 1) + (j_grid + 1) * nip1 + node_offset).ravel()
-                    tl = (i_grid + (j_grid + 1) * nip1 + node_offset).ravel()
-
-                    indices_t = np.column_stack([bl, br, tr, tl]).astype(np.int64).ravel()
-                    conn_indices_list.append(indices_t)
-
-                    node_offset += len(coords_t)
-
-                node_coords = np.asfortranarray(np.concatenate(node_coords_list))
-                cubed_sphere_conn_indices = np.concatenate(conn_indices_list)
-                cubed_sphere_conn_offsets = np.arange(0, len(cubed_sphere_conn_indices) + 1, 4, dtype=np.int64)
-
-                return axis_py.make_ugrid_mesh(node_coords, cubed_sphere_conn_offsets, cubed_sphere_conn_indices)
-        # 4. CF-UGRID standard
+    tile_lons, tile_lats = [], []
+    for tile in range(ntiles):
+        if x_values is None or y_values is None:
+            clon, clat = _synthesize_curvilinear_corners(lon_values[tile], lat_values[tile])
+        elif x_values.shape == (ntiles, 2 * ny + 1, 2 * nx + 1):
+            clon, clat = x_values[tile, ::2, ::2], y_values[tile, ::2, ::2]
+        elif x_values.shape == (ntiles, ny + 1, nx + 1):
+            clon, clat = x_values[tile], y_values[tile]
+        elif x_values.shape == (2 * ny + 1, 2 * nx + 1):
+            clon, clat = x_values[::2, ::2], y_values[::2, ::2]
         else:
-            node_lon, node_lat, element_conn = _get_ugrid_info(ds)
-            node_coords = np.asfortranarray(np.column_stack([node_lon, node_lat]))
-            ugrid_conn_offsets = np.arange(0, len(element_conn) + 1, 3, dtype=np.int64)
-            ugrid_conn_indices = element_conn.astype(np.int64)
-            return axis_py.make_ugrid_mesh(node_coords, ugrid_conn_offsets, ugrid_conn_indices)
-    else:
-        # Structured: regular or rectilinear/projected
-        if lon.ndim == 1 and lat.ndim == 1:
-            # Regular grid: derive true CF cell edges from the 1-D centers
-            # (midpoints, clamped to ±90 at the poles) instead of passing the
-            # centers themselves as corners.
-            return _make_regular_mesh_from_centers(np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64))
+            clon, clat = _synthesize_curvilinear_corners(lon_values[tile], lat_values[tile])
+        tile_lons.append(cell_corners(clon))
+        tile_lats.append(cell_corners(clat))
+    return _mesh_from_cell_bounds(np.concatenate(tile_lats), np.concatenate(tile_lons))
+
+
+def create_axis_mesh(
+    ds: xr.Dataset, method: str | None = None, *, periodic: bool = False, longitude_period: float = 360.0
+) -> axis_py.Mesh:
+    """Adapt xarray/CF metadata to the native C++ mesh constructors."""
+    if _ugrid_variables(ds) is not None:
+        node_lon, node_lat, offsets, indices = _get_ugrid_info(ds)
+        return axis_py.make_ugrid_mesh(np.asfortranarray(np.column_stack([node_lon, node_lat])), offsets, indices)
+
+    projected = _find_projected_grid(ds)
+    if projected is not None:
+        x, y, definition, attrs = projected
+        if not getattr(axis_py, "HAVE_PROJ", False):
+            raise RuntimeError(
+                "This dataset uses projected coordinates, but axis_py was built without PROJ. "
+                "Rebuild AXIS with -DAXIS_ENABLE_PROJ=ON to regrid projected grids."
+            )
+        xx = np.asarray(x, dtype=np.float64) * _projected_unit_scale(x, definition, attrs)
+        yy = np.asarray(y, dtype=np.float64) * _projected_unit_scale(y, definition, attrs)
+        if x.ndim == 1:
+            xx, yy = np.meshgrid(xx, yy, indexing="xy")
+        ny, nx = xx.shape
+        return axis_py.make_projected_mesh(nx, ny, definition, xx.ravel(), yy.ravel())
+
+    lon, lat, _, _, is_unstructured = _get_mesh_info(ds, method)
+
+    if is_unstructured and "verticesOnCell" in ds and "latVertex" in ds:
+        # Check if method is cell-centered (nearest/conservative/conservative2nd)
+        cell_centered = (method is not None) and (method.lower() in ["nearest", "conservative", "conservative2nd"])
+
+        # Normalize and wrap coordinates
+        v_lat = ds["latVertex"]
+        v_lon = ds["lonVertex"]
+        non_spatial_dims = _get_non_spatial_dims(ds)
+        isel_lat = {d: 0 for d in non_spatial_dims if d in v_lat.dims}
+        if isel_lat:
+            v_lat = v_lat.isel(isel_lat, drop=True)
+        isel_lon = {d: 0 for d in non_spatial_dims if d in v_lon.dims}
+        if isel_lon:
+            v_lon = v_lon.isel(isel_lon, drop=True)
+
+        node_lat = v_lat.values
+        node_lon = v_lon.values
+        if not np.any(np.abs(node_lat) > 2.0 * np.pi):
+            node_lat = np.degrees(node_lat)
+            node_lon = np.degrees(node_lon)
+        node_lon = np.mod(node_lon, 360.0)
+        node_coords = np.asfortranarray(np.column_stack([node_lon, node_lat]))
+
+        if cell_centered:
+            # Raw polygonal MPAS mesh directly (no triangulation!)
+            v_conn = ds["verticesOnCell"]
+            isel_conn = {d: 0 for d in non_spatial_dims if d in v_conn.dims}
+            if isel_conn:
+                v_conn = v_conn.isel(isel_conn, drop=True)
+
+            conn_raw = v_conn.values
+            n_edges = ds["nEdgesOnCell"].values if "nEdgesOnCell" in ds else np.full(conn_raw.shape[0], conn_raw.shape[1])
+
+            n_cells, max_edges = conn_raw.shape
+            mpas_conn_offsets = np.zeros(n_cells + 1, dtype=np.int64)
+            mpas_conn_index_list: list[int] = []
+            cell_mask = np.ones(n_cells, dtype=np.int32)
+            for cell, raw_arity in enumerate(n_edges):
+                arity = int(raw_arity)
+                if arity < 0 or arity > max_edges:
+                    raise ValueError(f"MPAS cell {cell} has invalid nEdgesOnCell={arity}")
+                if arity < 3:
+                    # Keep source-field indexing stable while marking
+                    # inactive/empty cells explicitly. The repeated-node
+                    # placeholder is never used by remapping because its
+                    # mask is zero.
+                    if node_coords.shape[0] == 0:
+                        raise ValueError("cannot represent masked MPAS cells without any mesh vertices")
+                    mpas_conn_index_list.extend([0, 0, 0])
+                    cell_mask[cell] = 0
+                else:
+                    mpas_conn_index_list.extend((conn_raw[cell, :arity] - 1).astype(np.int64).tolist())
+                mpas_conn_offsets[cell + 1] = len(mpas_conn_index_list)
+
+            mpas_conn_indices = np.asarray(mpas_conn_index_list, dtype=np.int64)
+            return axis_py.make_ugrid_mesh(node_coords, mpas_conn_offsets, mpas_conn_indices, cell_mask)
         else:
-            # 2D Curvilinear or Projected grid
-            # If coordinates have a grid_mapping or PROJ metadata, build a projected mesh
-            grid_mapping = None
-            for v in ds.variables:
-                if "grid_mapping_name" in ds[v].attrs:
-                    grid_mapping = ds[v].attrs["grid_mapping_name"]
-                    break
+            # Triangulated MPAS (for bilinear/bicubic/patch) - C++ accelerated
+            v_conn = ds["verticesOnCell"]
+            isel_conn = {d: 0 for d in non_spatial_dims if d in v_conn.dims}
+            if isel_conn:
+                v_conn = v_conn.isel(isel_conn, drop=True)
 
-            if grid_mapping == "lambert_conformal_conic":
-                # Generate local projection string and coordinates
-                # Host models can configure custom LCC params here, otherwise fallback to CONUS standard
-                if not getattr(axis_py, "HAVE_PROJ", False):
-                    raise RuntimeError(
-                        f"This dataset uses a '{grid_mapping}' grid_mapping, which "
-                        "requires projected-coordinate support, but axis_py was built without "
-                        "PROJ (AXIS_ENABLE_PROJ=OFF). Rebuild AXIS with -DAXIS_ENABLE_PROJ=ON "
-                        "to regrid projected grids."
-                    ) from None
-                proj_string = "+proj=lcc +lat_1=25 +lat_2=25 +lat_0=25 +lon_0=-95 +x_0=0 +y_0=0 +datum=WGS84 +units=m +no_defs"
-                ni, nj = shape[1], shape[0]
-                center_x = lon.values.ravel()
-                center_y = lat.values.ravel()
-                return axis_py.make_projected_mesh(ni, nj, proj_string, center_x, center_y)
-            else:
-                # Flat regular 2D fallback: rows share lon, columns share lat
-                ni, nj = shape[1], shape[0]
-                lon_1d = np.asarray(lon.values[:, 0] if ni == 1 else lon.values[0, :], dtype=np.float64)
-                lat_1d = np.asarray(lat.values[:, 0], dtype=np.float64)
-                lon_1d = np.asarray(lon.values[0, :], dtype=np.float64)
-                lat_1d = np.asarray(lat.values[:, 0], dtype=np.float64)
+            conn_raw = v_conn.values.astype(np.int64)
+            n_edges = (
+                ds["nEdgesOnCell"].values.astype(np.int64)
+                if "nEdgesOnCell" in ds
+                else np.full(conn_raw.shape[0], conn_raw.shape[1], dtype=np.int64)
+            )
 
-                return _make_regular_mesh_from_centers(lon_1d, lat_1d)
+            tri_res = axis_py.triangulate_poly_cells(node_coords, conn_raw, n_edges)
+            tri_conn_offsets = tri_res["conn_offsets"]
+            tri_conn_indices = tri_res["conn_indices"]
+            return axis_py.make_ugrid_mesh(node_coords, tri_conn_offsets, tri_conn_indices)
+    lon_values, lat_values = _geographic_values(lon), _geographic_values(lat)
+    if not is_unstructured:
+        return _make_regular_mesh_from_centers(
+            lon_values,
+            lat_values,
+            periodic=periodic,
+            longitude_period=longitude_period,
+        )
+
+    bounds_mesh = _try_cell_bounds_mesh(ds, lat, lon)
+    if bounds_mesh is not None:
+        return bounds_mesh
+    if lon.ndim == 2 and lat.ndim == 2:
+        return _structured_mesh_from_centers(
+            lon_values,
+            lat_values,
+            policy=axis_py.CornerPolicy.CurvilinearApproximate,
+            longitude_periodic=periodic,
+            longitude_period=longitude_period,
+        )
+    if lon.ndim == 3 and lat.shape == lon.shape:
+        return _tile_bounds(ds, lat, lon)
+    raise ValueError("unstructured coordinates require CF UGRID, MPAS, or cell polygon bounds")
 
 
 # ==============================================================================
@@ -637,16 +762,24 @@ class Geometry:
 class XarrayGeometry(Geometry):
     """Wraps an xarray Dataset or DataArray to defer mesh construction."""
 
-    def __init__(self, ds: xr.Dataset | xr.DataArray, method: str | None = None):
-        """Wrap a labeled dataset, optionally pinning the SCRIP detection method."""
+    def __init__(
+        self,
+        ds: xr.Dataset | xr.DataArray,
+        method: str | None = None,
+        *,
+        periodic: bool = False,
+        longitude_period: float = 360.0,
+    ):
+        """Store a labeled dataset and its mesh construction options."""
         self.ds = ds
         self.method = method
+        self.periodic = periodic
+        self.longitude_period = longitude_period
 
     def to_mesh(self) -> axis_py.Mesh:
         """Build the mesh via xarray coordinate auto-detection."""
-        # Keep 100% of existing, verified auto-detection and triangulation/centering logic!
-        ds_normalized = self.ds.to_dataset(name="_tmp_data") if isinstance(self.ds, xr.DataArray) else self.ds
-        return create_axis_mesh(ds_normalized, self.method)
+        ds_normalized = self.ds.to_dataset(name="_axis_data") if isinstance(self.ds, xr.DataArray) else self.ds
+        return create_axis_mesh(ds_normalized, self.method, periodic=self.periodic, longitude_period=self.longitude_period)
 
 
 class RectilinearGrid(Geometry):
@@ -663,15 +796,11 @@ class RectilinearGrid(Geometry):
 
     def to_mesh(self) -> axis_py.Mesh:
         """Convert centers to a rectilinear mesh using midpoint cell edges."""
-        lon_bounds = _rectilinear_cell_edges(self.lons)
-        lat_bounds = _rectilinear_cell_edges(self.lats, clamp=(-90.0, 90.0))
-        return _structured_mesh_from_centers(
+        return _make_regular_mesh_from_centers(
             self.lons,
             self.lats,
-            policy=axis_py.CornerPolicy.RectilinearMidpoint,
-            longitude_periodic=self.longitude_periodic,
+            periodic=self.longitude_periodic,
             longitude_period=self.longitude_period,
-            rectilinear_bounds=(lon_bounds, lat_bounds),
         )
 
 
@@ -733,9 +862,9 @@ class GaussianGrid(Geometry):
         else:
             lat_bounds[0] = -90.0
             lat_bounds[1:] = np.degrees(np.arcsin(np.clip(-1.0 + np.cumsum(weights), -1.0, 1.0)))
-        lon_bounds = _rectilinear_cell_edges(self.lons)
+        lons, lon_bounds = _longitude_centers_and_edges(self.lons, self.longitude_periodic, self.longitude_period)
         return _structured_mesh_from_centers(
-            self.lons,
+            lons,
             self.lats,
             policy=axis_py.CornerPolicy.GaussianLatLon,
             longitude_periodic=self.longitude_periodic,
@@ -810,7 +939,11 @@ class CurvilinearGrid(Geometry):
                 grid.set_corners(self.corner_lons.ravel(), self.corner_lats.ravel())
                 return grid.to_unstructured(
                     policy,
-                    axis_py.LongitudePeriodicity(self.longitude_periodic, self.longitude_period, True),
+                    axis_py.LongitudePeriodicity(
+                        self.longitude_periodic,
+                        self.longitude_period,
+                        _longitude_direction(self.lons, self.longitude_period),
+                    ),
                 )
             return _structured_mesh_from_centers(
                 self.lons,
@@ -928,28 +1061,22 @@ class GridFactory:
         lon_var: str | None = None,
         lat_var: str | None = None,
         method: str | None = None,
+        *,
+        periodic: bool = False,
+        longitude_period: float = 360.0,
     ) -> Geometry:
-        """
-        Build an explicit AXIS geometry from an xarray container.
-        """
+        """Build AXIS geometry from a labeled xarray container."""
         if lon_var and lat_var:
-            lons = ds[lon_var].values
-            lats = ds[lat_var].values
-            if lons.ndim == 1:
-                return RectilinearGrid(lons, lats)
-            return CurvilinearGrid(lons, lats)
-        return XarrayGeometry(ds, method=method)
+            lons = _geographic_values(ds[lon_var])
+            lats = _geographic_values(ds[lat_var])
+            geometry = RectilinearGrid if lons.ndim == 1 else CurvilinearGrid
+            return geometry(lons, lats, longitude_periodic=periodic, longitude_period=longitude_period)
+        return XarrayGeometry(ds, method=method, periodic=periodic, longitude_period=longitude_period)
 
     @staticmethod
-    def from_dict(mapping: dict) -> Geometry:
-        """
-        Build an explicit AXIS geometry from a dict of coordinate arrays.
-
-        Accepts either ``lon``/``lat`` or ``lons``/``lats`` keys; 1-D arrays yield a
-        RectilinearGrid, higher-dimensional arrays a CurvilinearGrid.
-        """
+    def from_dict(mapping: dict, *, periodic: bool = False, longitude_period: float = 360.0) -> Geometry:
+        """Build AXIS geometry from lon/lat or lons/lats coordinate arrays."""
         lons = np.asarray(mapping.get("lon") if mapping.get("lon") is not None else mapping.get("lons"))
         lats = np.asarray(mapping.get("lat") if mapping.get("lat") is not None else mapping.get("lats"))
-        if lons.ndim == 1:
-            return RectilinearGrid(lons, lats)
-        return CurvilinearGrid(lons, lats)
+        geometry = RectilinearGrid if lons.ndim == 1 else CurvilinearGrid
+        return geometry(lons, lats, longitude_periodic=periodic, longitude_period=longitude_period)
