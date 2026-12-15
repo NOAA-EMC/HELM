@@ -230,8 +230,7 @@ void bicubic_stencil_test(const halo::Communicator &comm, ExtrapolationAction ex
                 std::cout << "Bicubic stencil: " << sx * sy << " sources, masked=" << masked
                           << ", nearest-wet=" << (extrap == ExtrapolationAction::NearestWet) << std::endl;
             auto src = grid(sx, sy, comm.rank(), comm.size(), false, false, true);
-            // Mask destination zero too, so NearestWet exercises a dry-row
-            // fallback rather than only the already-populated bicubic rows.
+            // Mask destination zero to ensure NearestWet respects inactive targets.
             auto dst = grid(3, 3, comm.rank(), comm.size(), false, masked, false, true);
             auto all_src = grid(sx, sy, -1, comm.size(), false, false, true);
             auto all_dst = grid(3, 3, -1, comm.size(), false, masked, false, true);
@@ -266,7 +265,7 @@ void bicubic_stencil_test(const halo::Communicator &comm, ExtrapolationAction ex
                 axis::solver::apply(serial, axis::field_view<const double, 1>(global_q.data(), global_q.size()),
                                     axis::field_view<double, 1>(expected.data(), expected.size()));
                 if (masked && extrap == ExtrapolationAction::NearestWet && which == 2)
-                    check(expected.front() == 2.0, "bicubic nearest-wet fixture did not exercise dry-row fallback");
+                    check(expected.front() == 0.0, "bicubic nearest-wet extrapolation filled a masked destination");
                 compare(reference_values, expected, dst.cells, all_dst.cells);
                 compare(actual, expected, dst.cells, all_dst.cells);
             }

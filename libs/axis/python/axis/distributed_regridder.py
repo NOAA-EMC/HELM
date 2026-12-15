@@ -158,9 +158,7 @@ def _active_nodes(tile: MeshTile, rows: np.ndarray | None) -> np.ndarray:
     return np.unique(np.concatenate([ids[indices[offsets[row] : offsets[row + 1]]] for row in active]))
 
 
-def _build(
-    target: MeshTile, sources: tuple[tuple[np.ndarray, ...], ...], method: str, norm: str
-) -> tuple[bytes, tuple[Any, ...] | None] | None:
+def _build(target: MeshTile, sources: tuple[tuple[np.ndarray, ...], ...], method: str, norm: str) -> bytes | None:
     if not sources:
         return None
     nodes, offsets, indices, masks = [], [np.zeros(1, dtype=np.int64)], [], []
@@ -192,12 +190,11 @@ def _build(
     destination = axis_py.make_ugrid_mesh(target_arrays[0], target_arrays[1], target_arrays[2], target_arrays[3])
     config = {"method": method, "line_type": "great_circle", "unmapped": "ignore", "norm_type": norm}
     matrix = axis_py._generate_local_weight_block(source, destination, config)  # type: ignore[attr-defined]
-    reconstruction = axis_py._pack_reconstruction(matrix) if matrix.has_linear_reconstruction else None  # type: ignore[attr-defined]
-    return matrix.to_bytes(), reconstruction
+    return matrix.to_bytes()
 
 
 def _apply(
-    block: tuple[bytes, tuple[Any, ...] | None] | None,
+    block: bytes | None,
     size: int,
     batch: tuple[int, ...],
     *chunks: np.ndarray,
@@ -205,10 +202,7 @@ def _apply(
 ) -> np.ndarray:
     if block is None:
         return np.zeros((*batch, size))
-    payload, reconstruction = block
-    matrix = axis_py.Matrix.from_bytes(payload)
-    if reconstruction is not None:
-        axis_py._restore_reconstruction(matrix, *reconstruction)  # type: ignore[attr-defined]
+    matrix = axis_py.Matrix.from_bytes(block)
     if columns is not None:
         if not columns.size:
             return np.zeros((*batch, size))
@@ -220,17 +214,13 @@ def _apply(
     return np.asarray(axis_py.batch_apply(matrix, np.asfortranarray(flat))).T.reshape((*batch, size))
 
 
-def _block_columns(block: tuple[bytes, tuple[Any, ...] | None] | None) -> np.ndarray:
+def _block_columns(block: bytes | None) -> np.ndarray:
     if block is None:
         return np.empty(0, dtype=np.int64)
-    payload, reconstruction = block
-    matrix = axis_py.Matrix.from_bytes(payload)
-    active = np.unique(np.asarray(matrix.factor_col))
-    if reconstruction is None or not active.size:
-        return active
-    _, _, offsets, neighbors, *_ = reconstruction
-    required = (neighbors[offsets[i] : offsets[i + 1]] for i in active)
-    return np.unique(np.concatenate((active, *required)))
+    matrix = axis_py.Matrix.from_bytes(block)
+    if matrix.has_linear_reconstruction:
+        return axis_py._linear_source_columns(matrix)  # type: ignore[attr-defined]
+    return np.unique(np.asarray(matrix.factor_col))
 
 
 class DistributedRegridder:

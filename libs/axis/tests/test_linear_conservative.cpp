@@ -3,10 +3,13 @@
 
 #include <axis/detail/linear_geometry.hpp>
 #include <axis/solver/apply.hpp>
+#include <axis/solver/weight_cache.hpp>
 #include <axis/solver/weight_generator.hpp>
 #include <axis/topology/unstructured_mesh.hpp>
 #include <cmath>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 #include "common/test_kokkos_env.hpp"
@@ -125,6 +128,63 @@ TEST(LinearConservative, PlanarLinearExactnessAndCsrPermutation) {
     for (auto &v : q) v = 5 - 2 * v;
     for (auto &v : expected) v = 5 - 2 * v;
     EXPECT_LT(rms(run(m, q), expected), 4e-13);  // same geometry, different field
+}
+TEST(LinearConservative, WeightCachePreservesSecondOrderAndLimiter) {
+    using Cache = axis::solver::WeightCache;
+    auto a = grid(6), b = grid(11);
+    std::vector<double> q(a.n_cells());
+    for (std::size_t i = 0; i < q.size(); ++i) q[i] = planar_moments(polygon(a, i)).mean[0] < 0.5 ? 0 : 1;
+    for (bool limited : {false, true})
+        for (bool csr : {false, true}) {
+            auto original = generate(a, b, limited);
+            if (csr) original.to_csr();
+            const auto expected = run(original, q);
+            std::vector<uint8_t> blob(Cache::serialize(original, nullptr, 0));
+            Cache::serialize(original, blob.data(), blob.size());
+
+            auto restored = Cache::deserialize<Space>(blob.data(), blob.size());
+            ASSERT_TRUE(restored.has_linear_reconstruction());
+            EXPECT_EQ(restored.linear_reconstruction().limited, limited);
+            EXPECT_EQ(restored.is_csr(), csr);
+            const auto actual = run(restored, q);
+            EXPECT_LT(rms(expected, actual), 1e-15);
+            if (csr) EXPECT_EQ(std::memcmp(expected.data(), actual.data(), actual.size() * sizeof(double)), 0);
+
+            std::vector<uint8_t> restored_blob(Cache::serialize(restored, nullptr, 0));
+            Cache::serialize(restored, restored_blob.data(), restored_blob.size());
+            EXPECT_EQ(restored_blob, blob);
+        }
+}
+TEST(LinearConservative, WeightCacheRejectsMalformedSecondOrderPayload) {
+    using Cache = axis::solver::WeightCache;
+    auto m = generate(grid(3), grid(4), true);
+    std::vector<uint8_t> blob(Cache::serialize(m, nullptr, 0));
+    Cache::serialize(m, blob.data(), blob.size());
+    const auto extra = Cache::compute_blob_size(m.n_src(), m.n_dst(), m.nnz());
+    ASSERT_GT(blob.size(), extra);
+    EXPECT_THROW(Cache::deserialize<Space>(blob.data(), extra), std::runtime_error);
+    EXPECT_THROW(Cache::deserialize<Space>(blob.data(), blob.size() - 1), std::runtime_error);
+
+    auto invalid = blob;
+    invalid[9] |= 0x80;
+    EXPECT_THROW(Cache::deserialize<Space>(invalid.data(), invalid.size()), std::runtime_error);
+
+    invalid = blob;
+    const auto invalid_count = std::numeric_limits<uint64_t>::max();
+    std::memcpy(invalid.data() + extra, &invalid_count, sizeof(invalid_count));
+    EXPECT_THROW(Cache::deserialize<Space>(invalid.data(), invalid.size()), std::runtime_error);
+
+    invalid = blob;
+    const axis::index_t invalid_index = -1;
+    const auto offset_start = extra + 2 * sizeof(uint64_t) + 2 * m.nnz() * sizeof(double);
+    std::memcpy(invalid.data() + offset_start, &invalid_index, sizeof(invalid_index));
+    EXPECT_THROW(Cache::deserialize<Space>(invalid.data(), invalid.size()), std::runtime_error);
+
+    invalid = blob;
+    const auto index_start = offset_start + (m.n_src() + 1) * sizeof(axis::index_t);
+    ASSERT_GT(m.linear_reconstruction().neighbors.extent(0), 0);
+    std::memcpy(invalid.data() + index_start, &invalid_index, sizeof(invalid_index));
+    EXPECT_THROW(Cache::deserialize<Space>(invalid.data(), invalid.size()), std::runtime_error);
 }
 TEST(LinearConservative, ConstantsAndConservationBothModesAndNormalizations) {
     for (bool limited : {false, true})

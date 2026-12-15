@@ -66,7 +66,6 @@ def test_c96_to_global_regular_conservative():
 
     config = {
         "method": axis_py.Method.Conservative,
-        "periodic": False,
         "line_type": axis_py.LineType.GreatCircle,
         "norm_type": axis_py.NormType.FracArea,
         "unmapped": axis_py.UnmappedAction.Ignore,
@@ -90,7 +89,6 @@ def test_global_regular_to_c96_conservative():
 
     config = {
         "method": axis_py.Method.Conservative,
-        "periodic": False,
         "line_type": axis_py.LineType.GreatCircle,
         "norm_type": axis_py.NormType.FracArea,
         "unmapped": axis_py.UnmappedAction.Ignore,

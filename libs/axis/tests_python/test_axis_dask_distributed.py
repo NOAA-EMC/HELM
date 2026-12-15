@@ -85,26 +85,29 @@ def _great_circle_grid(nlon, nlat):
     return axis.CurvilinearGrid(lons, lats, corner_lons=corner_lons, corner_lats=corner_lats, longitude_periodic=True)
 
 
-def test_linear_conservative_rejects_serialization_paths(local_distributed_client, tmp_path):
-    """Conservative2ndOrder must fail fast on paths that would drop linear reconstruction."""
+def test_linear_conservative_cache_and_distributed_apply(local_distributed_client, tmp_path):
     import dask.array as da
     import xarray as xr
 
     _, client = local_distributed_client
     source = _great_circle_grid(8, 5)
     target = _great_circle_grid(12, 7)
-    field = xr.DataArray(da.ones((5, 8), chunks=(5, 8)), dims=("y", "x"), name="temperature")
+    values = np.sin(np.deg2rad(source.lats)) + np.cos(np.deg2rad(source.lons))
+    field = xr.DataArray(da.from_array(values, chunks=values.shape), dims=("y", "x"), name="temperature")
     regridder = axis.Regridder(source, target, method="conservative2nd")
+    expected = regridder(values)
+    first_order = axis.Regridder(source, target, method="conservative")(values)
+    assert np.max(np.abs(expected - first_order)) > 1e-3
 
-    with pytest.raises(ValueError, match="linear reconstruction"):
-        regridder.to_file(str(tmp_path / "weights.bin"))
+    path = tmp_path / "weights.bin"
+    regridder.to_file(str(path))
+    loaded = axis.Regridder(weights_file=str(path))
+    np.testing.assert_allclose(loaded(values.ravel()), expected.ravel(), rtol=1e-13, atol=1e-13)
     with pytest.raises(ValueError, match="linear reconstruction"):
         regridder.to_esmf(str(tmp_path / "weights.nc"))
-    with client:
-        with pytest.raises(ValueError, match="linear reconstruction"):
-            regridder(field).compute()
 
-    # The local (threaded) scheduler still works: no serialization involved.
-    result = regridder(field).compute(scheduler="threads")
-    assert np.all(np.isfinite(result.values))
-    regridder.close()
+    with client:
+        lazy = regridder(field)
+        del regridder
+        np.testing.assert_allclose(lazy.compute().values, expected, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(lazy.compute(scheduler="threads").values, expected, rtol=1e-13, atol=1e-13)

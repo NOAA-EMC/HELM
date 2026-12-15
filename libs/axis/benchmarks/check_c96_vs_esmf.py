@@ -132,7 +132,6 @@ def main():
     dst_mesh = axis_py.make_regular_mesh(NLON, NLAT, 0.0, -90.0, 1.0, 1.0)
     cfg = {
         "method": axis_py.Method.Conservative,
-        "periodic": False,
         "line_type": axis_py.LineType.GreatCircle,
         "norm_type": axis_py.NormType.FracArea,
         "unmapped": axis_py.UnmappedAction.Ignore,

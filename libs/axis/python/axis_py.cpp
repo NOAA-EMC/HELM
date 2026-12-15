@@ -52,9 +52,11 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -305,6 +307,13 @@ HostMesh make_multiface_mesh(nb::list face_specs, nb::list connection_specs, axi
 // ─── Helper: Parse RegridConfig from Python dict ─────────────────────────────
 
 axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
+    for (auto [key_obj, value] : config) {
+        if (!nb::isinstance<nb::str>(key_obj)) throw std::invalid_argument("RegridConfig dictionary keys must be strings");
+        const auto key = nb::cast<std::string>(key_obj);
+        if (key != "method" && key != "norm_type" && key != "unmapped" && key != "line_type" && key != "extrap_method" && key != "use_limiter")
+            throw std::invalid_argument("Unknown RegridConfig key: '" + key + "'");
+    }
+
     axis::solver::RegridConfig cfg;
 
     if (config.contains("method")) {
@@ -316,7 +325,7 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
             std::string m = nb::cast<std::string>(method_obj);
             if (m == "bilinear" || m == "Bilinear")
                 cfg.method = axis::solver::InterpolationMethod::Bilinear;
-            else if (m == "nearest_neighbor" || m == "NearestNeighbor")
+            else if (m == "nearest" || m == "nearest_neighbor" || m == "NearestNeighbor")
                 cfg.method = axis::solver::InterpolationMethod::NearestNeighbor;
             else if (m == "bicubic" || m == "Bicubic")
                 cfg.method = axis::solver::InterpolationMethod::Bicubic;
@@ -328,6 +337,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.method = axis::solver::InterpolationMethod::Conservative2ndOrder;
             else
                 throw std::invalid_argument("Unknown method: " + m);
+        } else {
+            throw std::invalid_argument("method must be an enum or string");
         }
     }
 
@@ -343,6 +354,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.norm_type = axis::solver::NormType::FracArea;
             else
                 throw std::invalid_argument("Unknown norm_type: " + s);
+        } else {
+            throw std::invalid_argument("norm_type must be an enum or string");
         }
     }
 
@@ -358,6 +371,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.unmapped = axis::solver::UnmappedAction::Ignore;
             else
                 throw std::invalid_argument("Unknown unmapped action: " + s);
+        } else {
+            throw std::invalid_argument("unmapped must be an enum or string");
         }
     }
 
@@ -373,6 +388,8 @@ axis::solver::RegridConfig parse_regrid_config(const nb::dict &config) {
                 cfg.line_type = axis::solver::LineType::GreatCircle;
             else
                 throw std::invalid_argument("Unknown line_type: " + s);
+        } else {
+            throw std::invalid_argument("line_type must be an enum or string");
         }
     }
 
@@ -621,7 +638,37 @@ NB_MODULE(axis_py, m) {
                 auto geometry = mesh.geometry_metadata();
                 geometry.boundary_model = model;
                 mesh.set_geometry_metadata(geometry);
-            });
+            })
+        .def_prop_ro(
+            "cell_mask",
+            [](const HostMesh &mesh) {
+                // Keep the previous allocation alive even if the mesh mask is replaced.
+                using Mask = Kokkos::View<int *, Kokkos::HostSpace>;
+                auto view = std::make_unique<Mask>(mesh.cell_mask_view());
+                static const int empty = 0;
+                const auto *data = view->extent(0) ? view->data() : &empty;
+                const std::size_t shape[] = {view->extent(0)};
+                nb::capsule owner(view.get(), [](void *p) noexcept { delete static_cast<Mask *>(p); });
+                view.release();
+                return nb::ndarray<nb::numpy, const int>(data, 1, shape, owner);
+            },
+            nb::rv_policy::move)
+        .def(
+            "set_cell_mask",
+            [](HostMesh &mesh, nb::object mask_obj) {
+                if (mask_obj.is_none()) {
+                    mesh.set_cell_mask({});
+                    return;
+                }
+                auto mask = nb::cast<Input<int, 1>>(mask_obj);
+                const auto size = mask.shape(0);
+                if (size && size != mesh.n_cells()) throw std::invalid_argument("Mesh.set_cell_mask: mask length must match mesh.n_cells");
+                require_aligned(mask.data());
+                Kokkos::View<int *, Kokkos::HostSpace> view("python_cell_mask", size);
+                for (std::size_t i = 0; i < size; ++i) view(i) = mask(i);
+                mesh.set_cell_mask(std::move(view));
+            },
+            "mask"_a = nb::none(), "Attach or clear a per-cell participation mask");
 
     bind_point_locator(m);
 
@@ -879,85 +926,71 @@ NB_MODULE(axis_py, m) {
             if (lon_bnds.shape(0) != n_cells || lon_bnds.shape(1) != nv) {
                 throw std::invalid_argument("parse_scrip_bounds: lon_bnds shape must match lat_bnds shape");
             }
-            std::vector<double> node_lons;
-            std::vector<double> node_lats;
-            std::vector<axis::index_t> conn_offsets;
-            std::vector<axis::index_t> conn_indices;
+            require_aligned(lat_bnds.data());
+            require_aligned(lon_bnds.data());
+            struct SphericalKey {
+                std::int64_t x, y, z;
+                bool operator==(const SphericalKey &) const = default;
+            };
+            struct SphericalHash {
+                std::size_t operator()(const SphericalKey &k) const noexcept {
+                    std::uint64_t h = static_cast<std::uint64_t>(k.x) * 0x9e3779b97f4a7c15ULL;
+                    h ^= static_cast<std::uint64_t>(k.y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    h ^= static_cast<std::uint64_t>(k.z) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                    return static_cast<std::size_t>(h);
+                }
+            };
 
-            conn_offsets.push_back(0);
-            axis::index_t node_counter = 0;
+            std::vector<double> node_lons, node_lats;
+            std::vector<axis::index_t> conn_offsets{0}, conn_indices;
+            {
+                nb::gil_scoped_release release;
+                constexpr double deg_to_rad = std::numbers::pi / 180.0;
+                constexpr double scale = 1e11;
+                std::unordered_map<SphericalKey, axis::index_t, SphericalHash> nodes;
+                nodes.reserve(elements(n_cells, 2));
+                conn_offsets.reserve(n_cells + 1);
+                conn_indices.reserve(elements(n_cells, nv));
 
-            for (std::size_t idx = 0; idx < n_cells; ++idx) {
-                // Filter out repeated padded corners
-                std::vector<std::pair<double, double>> cell_vertices;
-                for (std::size_t v = 0; v < nv; ++v) {
-                    double lat_val = lat_bnds(idx, v);
-                    double lon_val = lon_bnds(idx, v);
-
-                    // Skip repeated padded corners (standard CDO SCRIP padding)
-                    if (v > 0 && lat_val == lat_bnds(idx, v - 1) && lon_val == lon_bnds(idx, v - 1)) {
-                        continue;
+                for (std::size_t cell = 0; cell < n_cells; ++cell) {
+                    const auto begin = conn_indices.size();
+                    for (std::size_t v = 0; v < nv; ++v) {
+                        const double lat = lat_bnds(cell, v);
+                        const double raw_lon = lon_bnds(cell, v);
+                        if (!std::isfinite(lat) || !std::isfinite(raw_lon) || std::abs(lat) > 90.0)
+                            throw std::invalid_argument("parse_scrip_bounds: expected finite longitudes and latitudes in [-90, 90]");
+                        double lon = std::fmod(raw_lon, 360.0);
+                        if (lon < 0.0) lon += 360.0;
+                        if (lon >= 360.0) lon = 0.0;
+                        const double lat_rad = lat * deg_to_rad;
+                        const double lon_rad = lon * deg_to_rad;
+                        const double cos_lat = std::abs(lat) == 90.0 ? 0.0 : std::cos(lat_rad);
+                        const SphericalKey key{std::llround(scale * cos_lat * std::cos(lon_rad)), std::llround(scale * cos_lat * std::sin(lon_rad)),
+                                               std::llround(scale * std::sin(lat_rad))};
+                        auto [it, inserted] = nodes.try_emplace(key, static_cast<axis::index_t>(node_lons.size()));
+                        if (inserted) {
+                            node_lons.push_back(lon);
+                            node_lats.push_back(lat);
+                        }
+                        if (conn_indices.size() == begin || conn_indices.back() != it->second) conn_indices.push_back(it->second);
                     }
-                    cell_vertices.push_back({lon_val, lat_val});
+                    if (conn_indices.size() > begin + 1 && conn_indices.back() == conn_indices[begin]) conn_indices.pop_back();
+                    if (conn_indices.size() - begin < 3)
+                        throw std::invalid_argument("parse_scrip_bounds: a cell has fewer than three vertices after welding");
+                    conn_offsets.push_back(static_cast<axis::index_t>(conn_indices.size()));
                 }
-
-                std::size_t n_vertices = cell_vertices.size();
-                if (n_vertices < 3) {
-                    // Fallback: if too many repeated, just use the first 3
-                    cell_vertices = {
-                        {lon_bnds(idx, 0), lat_bnds(idx, 0)}, {lon_bnds(idx, 1), lat_bnds(idx, 1)}, {lon_bnds(idx, 2), lat_bnds(idx, 2)}};
-                    n_vertices = 3;
-                }
-
-                for (const auto &p : cell_vertices) {
-                    // Wrap longitudes to [0, 360]
-                    double wrapped_lon = std::fmod(p.first, 360.0);
-                    if (wrapped_lon < 0.0) {
-                        wrapped_lon += 360.0;
-                    }
-                    node_lons.push_back(wrapped_lon);
-                    node_lats.push_back(p.second);
-                    conn_indices.push_back(node_counter);
-                    node_counter++;
-                }
-
-                conn_offsets.push_back(conn_indices.size());
             }
-
-            nb::dict res;
-
-            // Return offsets, indices, lons, and lats as numpy arrays
-            auto off_uniq = std::make_unique<axis::index_t[]>(conn_offsets.size());
-            std::copy(conn_offsets.begin(), conn_offsets.end(), off_uniq.get());
-            auto ind_uniq = std::make_unique<axis::index_t[]>(conn_indices.size());
-            std::copy(conn_indices.begin(), conn_indices.end(), ind_uniq.get());
-            auto lon_uniq = std::make_unique<double[]>(node_lons.size());
-            std::copy(node_lons.begin(), node_lons.end(), lon_uniq.get());
-            auto lat_uniq = std::make_unique<double[]>(node_lats.size());
-            std::copy(node_lats.begin(), node_lats.end(), lat_uniq.get());
-
-            axis::index_t *raw_off = off_uniq.release();
-            nb::capsule owner_off(raw_off, [](void *p) noexcept { delete[] static_cast<axis::index_t *>(p); });
-            std::size_t shape_off[1] = {conn_offsets.size()};
-
-            axis::index_t *raw_ind = ind_uniq.release();
-            nb::capsule owner_ind(raw_ind, [](void *p) noexcept { delete[] static_cast<axis::index_t *>(p); });
-            std::size_t shape_ind[1] = {conn_indices.size()};
-
-            double *raw_lon = lon_uniq.release();
-            nb::capsule owner_lon(raw_lon, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape_lon[1] = {node_lons.size()};
-
-            double *raw_lat = lat_uniq.release();
-            nb::capsule owner_lat(raw_lat, [](void *p) noexcept { delete[] static_cast<double *>(p); });
-            std::size_t shape_lat[1] = {node_lats.size()};
-
-            res["node_lon"] = nb::ndarray<nb::numpy, double>(raw_lon, 1, shape_lon, std::move(owner_lon));
-            res["node_lat"] = nb::ndarray<nb::numpy, double>(raw_lat, 1, shape_lat, std::move(owner_lat));
-            res["conn_offsets"] = nb::ndarray<nb::numpy, axis::index_t>(raw_off, 1, shape_off, std::move(owner_off));
-            res["conn_indices"] = nb::ndarray<nb::numpy, axis::index_t>(raw_ind, 1, shape_ind, std::move(owner_ind));
-
-            return res;
+            auto to_array = []<typename T>(const std::vector<T> &values) {
+                auto buffer = std::make_unique_for_overwrite<T[]>(values.size());
+                std::copy(values.begin(), values.end(), buffer.get());
+                return owned_array(std::move(buffer), {values.size()});
+            };
+            nb::dict result;
+            result["node_lon"] = to_array(node_lons);
+            result["node_lat"] = to_array(node_lats);
+            result["conn_offsets"] = to_array(conn_offsets);
+            result["conn_indices"] = to_array(conn_indices);
+            return result;
         },
         "lat_bnds"_a, "lon_bnds"_a, "Parse SCRIP-style cell bounds to unstructured nodes and connectivity in C++");
 
@@ -1130,62 +1163,29 @@ NB_MODULE(axis_py, m) {
         },
         "mesh"_a, "config"_a);
 
-    m.def("_pack_reconstruction", [](const HostMatrix &matrix) {
+    m.def("_linear_source_columns", [](const HostMatrix &matrix) {
         const auto &data = matrix.linear_reconstruction();
-        auto indices = [](const auto &view) {
-            std::vector<axis::index_t> result(view.extent(0));
-            for (std::size_t i = 0; i < result.size(); ++i) result[i] = view(i);
-            return result;
-        };
-        auto pairs = [](const auto &view) {
-            std::vector<double> out;
-            for (std::size_t i = 0; i < view.extent(0); ++i) {
-                out.push_back(view(i, 0));
-                out.push_back(view(i, 1));
+        if (!data.enabled) throw std::invalid_argument("matrix has no linear reconstruction");
+        std::vector<axis::index_t> columns;
+        {
+            nb::gil_scoped_release release;
+            std::vector<bool> active(matrix.n_src()), required(matrix.n_src());
+            const auto cells = matrix.factor_col();
+            for (std::size_t k = 0; k < cells.extent(0); ++k) {
+                const auto cell = cells(k);
+                if (cell < 0 || static_cast<std::size_t>(cell) >= matrix.n_src())
+                    throw std::invalid_argument("linear reconstruction column is outside the source extent");
+                active[cell] = required[cell] = true;
             }
-            return out;
-        };
-        return nb::make_tuple(data.limited, pairs(data.moments), indices(data.neighbor_offsets), indices(data.neighbors),
-                              pairs(data.gradient_coefficients), indices(data.control_offsets), pairs(data.control_points));
-    });
-    m.def("_restore_reconstruction", [](HostMatrix &matrix, bool limited, const std::vector<double> &moments,
-                                        const std::vector<axis::index_t> &offsets, const std::vector<axis::index_t> &neighbors,
-                                        const std::vector<double> &coefficients, const std::vector<axis::index_t> &controls,
-                                        const std::vector<double> &points) {
-        using Mem = Kokkos::HostSpace;
-        auto indices = [](const char *name, const auto &values) {
-            Kokkos::View<axis::index_t *, Mem> view(name, values.size());
-            std::copy(values.begin(), values.end(), view.data());
-            return view;
-        };
-        auto pairs = [](const char *name, const auto &values) {
-            Kokkos::View<double *[2], Mem> view(name, values.size() / 2);
-            for (std::size_t i = 0; i < view.extent(0); ++i) {
-                view(i, 0) = values[2 * i];
-                view(i, 1) = values[2 * i + 1];
-            }
-            return view;
-        };
-        if (moments.size() != 2 * matrix.nnz() || offsets.size() != matrix.n_src() + 1 || coefficients.size() != 2 * neighbors.size() ||
-            controls.size() != matrix.n_src() + 1 || points.size() % 2)
-            throw std::invalid_argument("invalid reconstruction payload");
-        auto valid_offsets = [](const auto &values, std::size_t count) {
-            return values.front() == 0 && values.back() >= 0 && static_cast<std::size_t>(values.back()) == count &&
-                   std::is_sorted(values.begin(), values.end());
-        };
-        if (!valid_offsets(offsets, neighbors.size()) || !valid_offsets(controls, points.size() / 2) ||
-            std::any_of(neighbors.begin(), neighbors.end(), [&](auto cell) { return cell < 0 || static_cast<std::size_t>(cell) >= matrix.n_src(); }))
-            throw std::invalid_argument("invalid reconstruction indices");
-        axis::solver::LinearReconstruction<Mem> data;
-        data.enabled = true;
-        data.limited = limited;
-        data.moments = pairs("dask_moments", moments);
-        data.neighbor_offsets = indices("dask_neighbor_offsets", offsets);
-        data.neighbors = indices("dask_neighbors", neighbors);
-        data.gradient_coefficients = pairs("dask_gradient_coefficients", coefficients);
-        data.control_offsets = indices("dask_control_offsets", controls);
-        data.control_points = pairs("dask_control_points", points);
-        matrix.set_linear_reconstruction(std::move(data));
+            for (std::size_t cell = 0; cell < active.size(); ++cell)
+                if (active[cell])
+                    for (auto k = data.neighbor_offsets(cell); k < data.neighbor_offsets(cell + 1); ++k) required[data.neighbors(k)] = true;
+            for (std::size_t cell = 0; cell < required.size(); ++cell)
+                if (required[cell]) columns.push_back(static_cast<axis::index_t>(cell));
+        }
+        auto result = std::make_unique_for_overwrite<axis::index_t[]>(columns.size());
+        std::copy(columns.begin(), columns.end(), result.get());
+        return owned_array(std::move(result), {columns.size()});
     });
 
     bind_apply<double>(m);

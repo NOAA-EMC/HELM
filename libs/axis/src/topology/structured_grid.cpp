@@ -108,6 +108,8 @@ void validate_axis_bounds(Kokkos::View<double *, MemorySpace> bounds, double per
     using exec_space = typename detail::exec_space_t<MemorySpace>;
     const std::size_t n = bounds.extent(0);
     auto values = bounds;
+    // Periodic explicit bounds span an unwrapped period, including a single full-width cell.
+    const bool wrap_steps = wrap && !require_period_span;
     std::size_t errors = 0;
     using Range = Kokkos::RangePolicy<exec_space, Kokkos::IndexType<std::size_t>>;
     exec_space exec{};
@@ -120,14 +122,14 @@ void validate_axis_bounds(Kokkos::View<double *, MemorySpace> bounds, double per
             }
             if (k > 0) {
                 double first_step = values(1) - values(0);
-                if (wrap) {
+                if (wrap_steps) {
                     if (first_step > 0.5 * period)
                         first_step -= period;
                     else if (first_step < -0.5 * period)
                         first_step += period;
                 }
                 double step = values(k) - values(k - 1);
-                if (wrap) {
+                if (wrap_steps) {
                     if (step > 0.5 * period)
                         step -= period;
                     else if (step < -0.5 * period)

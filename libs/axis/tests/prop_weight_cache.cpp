@@ -82,6 +82,11 @@ RC_GTEST_PROP(PropWeightCache, SerializeDeserializeProducesBitwiseIdenticalApply
     std::vector<uint8_t> blob(blob_size);
     const std::size_t written = axis::solver::WeightCache::serialize(original, blob.data(), blob_size);
     RC_ASSERT(written == blob_size);
+    RC_ASSERT(blob_size == axis::solver::WeightCache::compute_blob_size(n_src, n_dst, nnz));
+    uint32_t version{};
+    std::memcpy(&version, blob.data() + 4, sizeof(version));
+    RC_ASSERT(version == 1);
+    for (std::size_t i = 9; i < 16; ++i) RC_ASSERT(blob[i] == 0);
 
     // Deserialize
     auto restored = axis::solver::WeightCache::deserialize<Kokkos::HostSpace>(blob.data(), blob_size);
