@@ -141,6 +141,7 @@ struct DatasetRecord {
 
     std::unique_ptr<Backend_Driver> driver;
     std::int32_t mode = AMIO_MODE_WRITE;
+    bool serial_io = false;
     HandleTable::Token token = 0;
     std::uint64_t dataset_id = 0;
 

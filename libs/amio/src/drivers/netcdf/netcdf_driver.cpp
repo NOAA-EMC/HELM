@@ -377,13 +377,14 @@ void NetCDF_Driver::open_write(const conf::Config &config) {
 
     // Determine if parallel I/O is required (only if MPI is initialized and rank size > 1)
     use_parallel_ = false;
+    const bool serial_io = config.get_or<bool>("serial_io", false);
 #ifdef AMIO_HAS_MPI
     int mpi_initialized = 0;
     if (MPI_Initialized(&mpi_initialized) != MPI_SUCCESS) throw std::runtime_error("NetCDF_Driver: MPI_Initialized failed");
     int mpi_finalized = 0;
     if (MPI_Finalized(&mpi_finalized) != MPI_SUCCESS || mpi_finalized) throw std::runtime_error("NetCDF_Driver: MPI is finalized");
     if (comm_ == MPI_COMM_NULL) comm_ = g_amio_parent_comm;
-    if (mpi_initialized && comm_ != MPI_COMM_NULL) {
+    if (!serial_io && mpi_initialized && comm_ != MPI_COMM_NULL) {
         int comm_size = 1;
         if (MPI_Comm_size(comm_, &comm_size) != MPI_SUCCESS) throw std::runtime_error("NetCDF_Driver: MPI_Comm_size failed");
         if (comm_size > 1) {
@@ -391,6 +392,7 @@ void NetCDF_Driver::open_write(const conf::Config &config) {
         }
     }
 #endif
+    (void)serial_io;
 
     // Create the file (R7.4 parallel mode or fallback sequential).
     int status;

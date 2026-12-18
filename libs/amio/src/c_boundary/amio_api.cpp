@@ -33,9 +33,11 @@
 // of the AMIO_API macro, not by build-flag handshakes.
 #define AMIO_BUILDING_LIBRARY 1
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <new>  // std::bad_alloc
 #include <type_traits>
@@ -43,6 +45,26 @@
 #include "amio/amio.h"
 #include "c_boundary/amio_core.hpp"
 #include "c_boundary/handle_table.hpp"
+
+extern "C" AMIO_API amio_status_t amio_stream_file(const char *path, amio_file_chunk_callback_t callback, void *user_data) {
+    if (path == nullptr || *path == '\0' || callback == nullptr) return AMIO_ERR_INVALID_INPUT;
+    try {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return AMIO_ERR_BACKEND_FAILURE;
+        std::array<char, 65536> buffer{};
+        while (input.read(buffer.data(), buffer.size()) || input.gcount() > 0) {
+            const auto status = callback(buffer.data(), static_cast<std::size_t>(input.gcount()), user_data);
+            if (status != AMIO_OK) return status;
+        }
+        return input.eof() && !input.bad() ? AMIO_OK : AMIO_ERR_BACKEND_FAILURE;
+    } catch (const std::exception &error) {
+        std::cerr << "[AMIO ERROR] file streaming failed: " << error.what() << std::endl;
+        return AMIO_ERR_BACKEND_FAILURE;
+    } catch (...) {
+        std::cerr << "[AMIO ERROR] file streaming failed: unknown exception" << std::endl;
+        return AMIO_ERR_BACKEND_FAILURE;
+    }
+}
 
 // The exception cordon translates any C++ exception thrown from
 // the private implementation into a documented AMIO_ERR_* code so

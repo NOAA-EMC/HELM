@@ -181,9 +181,14 @@ and `amio_get_dimension_length` expose original ordered dimensions, including
 time. `amio_get_attribute_info` reports the stored type and element count
 before a value is read. For legacy `amio_write`/`amio_read`, NetCDF scalar
 variables use an `amio_shape_t` with rank zero and zeroed extents and strides.
-Set `serial_io: true` in a NetCDF read manifest for independent rank-local
-opens. This option is not supported for writes. NetCDF datasets can also be
-opened without initializing MPI.
+Set `serial_io: true` in a NetCDF manifest for independent rank-local
+opens, reads, and writes. Each writer must use a distinct path or otherwise
+ensure exclusive access to its file. NetCDF datasets can also be opened
+without initializing MPI.
+
+`amio_stream_file` reads a local file as bounded byte chunks, independently
+of MPI and dataset handles. It is suitable for checksums and text documents;
+the callback must consume or copy each borrowed chunk before returning.
 
 ## Public API Surface
 

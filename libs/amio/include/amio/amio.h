@@ -55,6 +55,21 @@ extern "C" {
  * ----------------------------------------------------------------- */
 
 /**
+ * @brief Stream a local file in bounded chunks without MPI participation.
+ *
+ * The callback receives borrowed bytes valid only during the call. It must
+ * not throw across the C boundary; any non-OK return stops the stream and is
+ * returned to the caller. An empty file produces no callback. Read failures
+ * return AMIO_ERR_BACKEND_FAILURE. The file may change while being read.
+ *
+ * @param path Nonempty local file path.
+ * @param callback Receiver for each chunk.
+ * @param user_data Opaque callback context, possibly NULL.
+ */
+typedef amio_status_t (*amio_file_chunk_callback_t)(const void *bytes, size_t size, void *user_data);
+AMIO_API amio_status_t amio_stream_file(const char *path, amio_file_chunk_callback_t callback, void *user_data);
+
+/**
  * @brief Initialize AMIO from a configuration manifest.
  *
  * Creates an AMIO_Core context that owns the Staging_Pool, Worker_Pool,
@@ -225,8 +240,10 @@ AMIO_API amio_status_t amio_write(amio_dataset_handle dataset, const char *var_n
 /**
  * @brief Collectively define a fixed schema before writing shared NetCDF arrays.
  *
- * Every rank must call this before the first write, with the same ordered
- * descriptors. AMIO defines all dimensions and variables in one metadata
+ * For a shared dataset, every rank must call this before the first write,
+ * with the same ordered descriptors. A NetCDF dataset opened with
+ * `serial_io: true` is rank-local and requires no cross-rank agreement.
+ * AMIO defines all dimensions and variables in one metadata
  * phase and configures collective access once. Subsequent amio_write_region()
  * calls must match a declared name, dtype, rank, and global shape.
  *
@@ -251,9 +268,11 @@ AMIO_API amio_status_t amio_prepare_write_schema(amio_dataset_handle dataset, co
  *
  * Payload is contiguous row-major; shape describes the local payload, region
  * describes its global destination. Supports NetCDF and TensorStore Zarr.
- * All ranks must submit NetCDF variables in the same order with matching global
- * shapes/types, and collectively open/flush/close in the same order. MPI must
- * provide MPI_THREAD_MULTIPLE for background NetCDF I/O. Zarr stores one array
+ * For shared NetCDF datasets, all ranks must submit variables in the same
+ * order with matching global shapes/types, and collectively open/flush/close
+ * in the same order. A NetCDF dataset with `serial_io: true` is rank-local;
+ * callers must ensure exclusive access to its path. MPI must provide
+ * MPI_THREAD_MULTIPLE for background shared NetCDF I/O. Zarr stores one array
  * per dataset; its manifest array_shape must match region.global_extents.
  * Callers assign disjoint regions; overlapping cross-rank writes are undefined.
  * Same snapshot ownership, wait, and admission errors as amio_write().

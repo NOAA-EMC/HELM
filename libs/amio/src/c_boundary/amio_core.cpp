@@ -373,7 +373,6 @@ amio_status_t open_dataset_from_config(void *core_payload, const Config &config,
     // Extract backend key from configuration.
     const std::string &backend_key = config.backend;
     const bool serial_netcdf = (backend_key == "netcdf4" || backend_key == "netcdf") && manifest_cfg.get_or<bool>("serial_io", false);
-    if (serial_netcdf && mode == AMIO_MODE_WRITE) return AMIO_ERR_UNSUPPORTED;
 
     // Look up the driver in the factory.
     amio_err_t factory_err = AMIO_OK;
@@ -449,6 +448,7 @@ amio_status_t open_dataset_from_config(void *core_payload, const Config &config,
     record->manifest_config = std::move(manifest_cfg);
     record->driver = std::move(driver);
     record->mode = mode;
+    record->serial_io = serial_netcdf;
     record->dataset_id = core->next_dataset_id.fetch_add(1);
     record->core = core;  // back-pointer for write path access to staging/worker
     // Write scheduling needs the backend key to share an ordering domain
@@ -835,10 +835,11 @@ amio_status_t prepare_write_schema(void *dataset_payload, const amio_write_varia
         }
     }
 
-    auto status = agree_collective_status(core, local_status);
+    auto *collective_core = record->serial_io ? nullptr : core;
+    auto status = agree_collective_status(collective_core, local_status);
     if (status != AMIO_OK) return status;
 
-    status = agree_collective_hash(core, hash);
+    status = agree_collective_hash(collective_core, hash);
     if (status != AMIO_OK) return status;
 
     try {
@@ -852,7 +853,7 @@ amio_status_t prepare_write_schema(void *dataset_payload, const amio_write_varia
         core->logger.log(logs::Severity_Level::ERROR, "prepare write schema failed: unknown exception");
         local_status = AMIO_ERR_BACKEND_FAILURE;
     }
-    status = agree_collective_status(core, local_status);
+    status = agree_collective_status(collective_core, local_status);
     if (status != AMIO_OK) {
         record->write_schema_failed = true;
         return status;
@@ -1260,13 +1261,14 @@ amio_status_t write_region_batch(void *dataset_payload, const amio_region_write_
             }
         }
 
-        auto status = agree_collective_status(core, local_status);
+        auto *collective_core = record->serial_io ? nullptr : core;
+        auto status = agree_collective_status(collective_core, local_status);
         if (status != AMIO_OK) {
             if (staging_buf != nullptr) core->staging_pool.get()->release(staging_buf);
             return status;
         }
 
-        status = agree_collective_hash(core, schema_hash);
+        status = agree_collective_hash(collective_core, schema_hash);
         if (status != AMIO_OK) {
             if (staging_buf != nullptr) core->staging_pool.get()->release(staging_buf);
             return status;

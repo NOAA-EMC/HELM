@@ -560,6 +560,11 @@ endif()
 add_test(NAME unit.config_loader COMMAND test_config_loader)
 set_tests_properties(unit.config_loader PROPERTIES LABELS "unit;config;loader" TIMEOUT 30)
 
+add_executable(test_file_stream test_file_stream.cpp)
+target_link_libraries(test_file_stream PRIVATE AMIO::amio_core)
+add_test(NAME unit.file_stream COMMAND test_file_stream)
+set_tests_properties(unit.file_stream PROPERTIES LABELS "unit;io" TIMEOUT 30)
+
 # ####################################################################################################################################################
 # test_dataset_lifecycle
 #
