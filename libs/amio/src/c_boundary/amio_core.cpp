@@ -372,6 +372,8 @@ amio_status_t open_dataset_from_config(void *core_payload, const Config &config,
 
     // Extract backend key from configuration.
     const std::string &backend_key = config.backend;
+    const bool serial_netcdf = (backend_key == "netcdf4" || backend_key == "netcdf") && manifest_cfg.get_or<bool>("serial_io", false);
+    if (serial_netcdf && mode == AMIO_MODE_WRITE) return AMIO_ERR_UNSUPPORTED;
 
     // Look up the driver in the factory.
     amio_err_t factory_err = AMIO_OK;
@@ -408,7 +410,8 @@ amio_status_t open_dataset_from_config(void *core_payload, const Config &config,
             return AMIO_ERR_INVALID_INPUT;
         }
         if (size > 1 && core->worker_pool &&
-            (backend_key == "netcdf4" || backend_key == "netcdf" || (backend_key == "grib2" && mode == AMIO_MODE_WRITE && size > 1))) {
+            (((backend_key == "netcdf4" || backend_key == "netcdf") && !serial_netcdf) ||
+             (backend_key == "grib2" && mode == AMIO_MODE_WRITE))) {
             halo::Environment::initialize();
             MpiThreadingConfig threading{};
             threading.requires_background_mpi_io = true;
