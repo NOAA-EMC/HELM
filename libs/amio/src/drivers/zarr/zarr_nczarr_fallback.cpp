@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "drivers/common/netcdf_mutex.hpp"
+#include "drivers/common/netcdf_attributes.hpp"
 #include "drivers/common/var_attributes.hpp"
 #include "drivers/zarr/zarr_driver.hpp"
 #include "factory/backend_factory.hpp"
@@ -103,6 +104,7 @@ void nczarr_write_attributes(int ncid, int varid, const VarAttributes &attrs, in
         const std::string &name = kv.first;
         const AttrValue &val = kv.second;
 
+        if (write_typed_netcdf_attribute(ncid, varid, name, val, var_nc_type)) continue;
         if (val.is_numeric) {
             if (name == "_FillValue" && varid != NC_GLOBAL && var_nc_type != NC_NAT) {
                 if (var_nc_type == NC_FLOAT) {
@@ -114,18 +116,18 @@ void nczarr_write_attributes(int ncid, int varid, const VarAttributes &attrs, in
                     nczarr_check(nc_put_att_double(ncid, varid, name.c_str(), NC_DOUBLE, 1, &d), "nc_put_att_double('" + name + "')");
                     continue;
                 } else if (var_nc_type == NC_INT) {
-                    int i = static_cast<int>(val.number);
+                    int i = checked_legacy_attribute_integer<int>(val);
                     nczarr_check(nc_put_att_int(ncid, varid, name.c_str(), NC_INT, 1, &i), "nc_put_att_int('" + name + "')");
                     continue;
                 } else if (var_nc_type == NC_INT64) {
-                    long long ll = static_cast<long long>(val.number);
+                    long long ll = checked_legacy_attribute_integer<long long>(val);
                     nczarr_check(nc_put_att_longlong(ncid, varid, name.c_str(), NC_INT64, 1, &ll), "nc_put_att_longlong('" + name + "')");
                     continue;
                 }
             }
 
             if (val.is_integer) {
-                long long ll = static_cast<long long>(val.number);
+                long long ll = checked_legacy_attribute_integer<long long>(val);
                 nczarr_check(nc_put_att_longlong(ncid, varid, name.c_str(), NC_INT64, 1, &ll), "nc_put_att_longlong('" + name + "')");
             } else {
                 double d = val.number;
@@ -238,11 +240,16 @@ void Zarr_Driver::open_write(const conf::Config &config) {
     // Write the global CF/UGRID `Conventions` attribute plus any extra
     // global attributes.  These surface as Zarr group attributes
     // (.zattrs) through NCZarr.
-    {
+    try {
         const std::string &conv = attributes_.conventions;
         nczarr_check(nc_put_att_text(ncid_, NC_GLOBAL, "Conventions", conv.size(), conv.c_str()), "nc_put_att_text(Conventions)");
         nczarr_write_attributes(ncid_, NC_GLOBAL, attributes_.global, NC_NAT);
         global_attrs_written_ = true;
+    } catch (const std::exception &) {
+        const int abort_status = nc_abort(ncid_);
+        ncid_ = -1;
+        if (abort_status != NC_NOERR) std::cerr << "NCZarr: abort after attribute failure: " << nc_strerror(abort_status) << std::endl;
+        throw;
     }
 
     is_open_ = true;

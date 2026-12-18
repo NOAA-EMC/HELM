@@ -448,6 +448,20 @@ if(netCDF_FOUND AND MPI_CXX_FOUND)
     set_tests_properties(integration.mpi_netcdf_named_dimensions integration.mpi_netcdf_invalid_dimensions integration.mpi_netcdf_dotted_dimensions
                          PROPERTIES LABELS "integration;mpi;write" TIMEOUT 90 RUN_SERIAL TRUE)
 
+    add_executable(test_mpi_serial_netcdf_write test_mpi_serial_netcdf_write.cpp)
+    target_link_libraries(test_mpi_serial_netcdf_write PRIVATE AMIO::amio_core MPI::MPI_CXX)
+    if(AMIO_NETCDF_PAR_LIB)
+        if(_named_nc_inc)
+            target_include_directories(test_mpi_serial_netcdf_write PRIVATE ${_named_nc_inc})
+        endif()
+        target_link_libraries(test_mpi_serial_netcdf_write PRIVATE ${AMIO_NETCDF_PAR_LIB})
+    else()
+        target_link_libraries(test_mpi_serial_netcdf_write PRIVATE netCDF::netcdf)
+    endif()
+    add_test(NAME integration.mpi_serial_netcdf_write COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                                                             $<TARGET_FILE:test_mpi_serial_netcdf_write> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(integration.mpi_serial_netcdf_write PROPERTIES LABELS "integration;mpi;write" TIMEOUT 30 RUN_SERIAL TRUE)
+
     add_executable(test_mpi_region_write test_mpi_region_write.cpp)
     target_link_libraries(test_mpi_region_write PRIVATE AMIO::amio_core HELM::HALO HELM::LOGS)
     if(AMIO_NETCDF_PAR_LIB)

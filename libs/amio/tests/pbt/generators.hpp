@@ -246,7 +246,7 @@ namespace amio::pbt {
 
 // Generate an invalid shape (for negative testing).
 // Produces shapes with:
-//   - rank outside [1, 7], OR
+//   - rank outside [0, 7], OR
 //   - zero/negative extents, OR
 //   - non-zero entries beyond rank
 inline rc::Gen<amio_shape_t> genInvalidShape() {
@@ -258,8 +258,8 @@ inline rc::Gen<amio_shape_t> genInvalidShape() {
 
         switch (kind) {
             case 0: {
-                // rank = 0
-                shape.rank = 0;
+                // negative rank
+                shape.rank = -1;
                 break;
             }
             case 1: {

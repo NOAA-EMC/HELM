@@ -55,6 +55,21 @@ extern "C" {
  * ----------------------------------------------------------------- */
 
 /**
+ * @brief Stream a local file in bounded chunks without MPI participation.
+ *
+ * The callback receives borrowed bytes valid only during the call. It must
+ * not throw across the C boundary; any non-OK return stops the stream and is
+ * returned to the caller. An empty file produces no callback. Read failures
+ * return AMIO_ERR_BACKEND_FAILURE. The file may change while being read.
+ *
+ * @param path Nonempty local file path.
+ * @param callback Receiver for each chunk.
+ * @param user_data Opaque callback context, possibly NULL.
+ */
+typedef amio_status_t (*amio_file_chunk_callback_t)(const void *bytes, size_t size, void *user_data);
+AMIO_API amio_status_t amio_stream_file(const char *path, amio_file_chunk_callback_t callback, void *user_data);
+
+/**
  * @brief Initialize AMIO from a configuration manifest.
  *
  * Creates an AMIO_Core context that owns the Staging_Pool, Worker_Pool,
@@ -193,6 +208,8 @@ AMIO_API amio_status_t amio_close_dataset(amio_dataset_handle dataset);
  * The host data is copied into the Staging_Pool synchronously, so the
  * caller may safely modify or free `host_data` after this call returns.
  * The actual I/O to the backend proceeds asynchronously.
+ * The NetCDF backend accepts a rank-zero shape (all extents and strides
+ * zero) for one scalar element. Region writes do not support scalars.
  *
  * For shared-file GRIB2, each call encodes one complete F32 field per rank.
  * All participating ranks must submit the same number of calls in the same
@@ -223,8 +240,10 @@ AMIO_API amio_status_t amio_write(amio_dataset_handle dataset, const char *var_n
 /**
  * @brief Collectively define a fixed schema before writing shared NetCDF arrays.
  *
- * Every rank must call this before the first write, with the same ordered
- * descriptors. AMIO defines all dimensions and variables in one metadata
+ * For a shared dataset, every rank must call this before the first write,
+ * with the same ordered descriptors. A NetCDF dataset opened with
+ * `serial_io: true` is rank-local and requires no cross-rank agreement.
+ * AMIO defines all dimensions and variables in one metadata
  * phase and configures collective access once. Subsequent amio_write_region()
  * calls must match a declared name, dtype, rank, and global shape.
  *
@@ -249,9 +268,11 @@ AMIO_API amio_status_t amio_prepare_write_schema(amio_dataset_handle dataset, co
  *
  * Payload is contiguous row-major; shape describes the local payload, region
  * describes its global destination. Supports NetCDF and TensorStore Zarr.
- * All ranks must submit NetCDF variables in the same order with matching global
- * shapes/types, and collectively open/flush/close in the same order. MPI must
- * provide MPI_THREAD_MULTIPLE for background NetCDF I/O. Zarr stores one array
+ * For shared NetCDF datasets, all ranks must submit variables in the same
+ * order with matching global shapes/types, and collectively open/flush/close
+ * in the same order. A NetCDF dataset with `serial_io: true` is rank-local;
+ * callers must ensure exclusive access to its path. MPI must provide
+ * MPI_THREAD_MULTIPLE for background shared NetCDF I/O. Zarr stores one array
  * per dataset; its manifest array_shape must match region.global_extents.
  * Callers assign disjoint regions; overlapping cross-rank writes are undefined.
  * Same snapshot ownership, wait, and admission errors as amio_write().
@@ -314,7 +335,8 @@ AMIO_API amio_status_t amio_write_region_batch(amio_dataset_handle dataset, cons
  * @param[in]  dataset   A read dataset handle from amio_open_dataset().
  * @param[in]  var_name  NUL-terminated variable identifier.
  * @param[in]  timestep  Timestep index to read.
- * @param[in]  bbox      Optional bounding box (NULL for full payload).
+ * @param[in]  bbox      Optional bounding box (NULL for full payload; must be
+ *                       NULL for a scalar variable).
  * @param[out] out_view  On success, receives the view handle. Caller MUST
  *                       release with amio_release_view() (R5.6, R5.9).
  *
@@ -349,6 +371,33 @@ AMIO_API amio_status_t amio_read(amio_dataset_handle dataset, const char *var_na
  *   - AMIO_ERR_BACKEND_FAILURE — variable absent / driver cannot describe it
  */
 AMIO_API amio_status_t amio_describe(amio_dataset_handle dataset, const char *var_name, amio_shape_t *out_shape, int64_t *out_total_timesteps);
+
+/**
+ * Query raw NetCDF dimensions, independently of amio_describe's time slicing.
+ * The variable rank and dimension indices use the original on-disk order.
+ * A scalar variable has rank zero. Dimension lengths include unlimited axes'
+ * current lengths. Names are NUL-terminated; pass NULL with capacity zero to
+ * query the required length, excluding the terminator. A too-small buffer
+ * returns AMIO_ERR_BUFFER_TOO_SMALL without writing a partial name.
+ *
+ * These operations require a read-mode dataset. Missing objects or unsupported
+ * backends return AMIO_ERR_BACKEND_FAILURE; invalid arguments or indices return
+ * AMIO_ERR_INVALID_INPUT.
+ */
+AMIO_API amio_status_t amio_get_dimension_length(amio_dataset_handle dataset, const char *dim_name, int64_t *out_length);
+AMIO_API amio_status_t amio_get_variable_rank(amio_dataset_handle dataset, const char *var_name, size_t *out_rank);
+AMIO_API amio_status_t amio_get_variable_dimension(amio_dataset_handle dataset, const char *var_name, size_t index, char *out_name,
+                                                   size_t name_capacity, size_t *out_name_length, int64_t *out_length);
+
+/**
+ * Query an attribute's stored type and element count, without conversion.
+ * Pass NULL or "" as var_name for global attributes. For AMIO_ATTR_TEXT the
+ * count is bytes; for AMIO_ATTR_STRING it is the number of strings.
+ * Missing attributes, unsupported types, and unsupported backends return
+ * AMIO_ERR_BACKEND_FAILURE. The dataset must be open for reading.
+ */
+AMIO_API amio_status_t amio_get_attribute_info(amio_dataset_handle dataset, const char *var_name, const char *attr_name,
+                                               amio_stored_attribute_type_t *out_type, size_t *out_count);
 
 /**
  * @brief Read a variable's text attribute (e.g. "units", "calendar").
