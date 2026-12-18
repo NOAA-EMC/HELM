@@ -1,7 +1,7 @@
 // test_p20_invalid_write_input.cpp -- Property test P20: Invalid write
 // input rejection.
 //
-// For any amio_write with null pointer, unsupported dtype, rank zero,
+// For any amio_write with null pointer, unsupported dtype, negative rank,
 // or zero/negative extent: returns AMIO_ERR_INVALID_INPUT, no
 // Staging_Pool buffer acquired, no task enqueued.
 //
@@ -137,22 +137,22 @@ TEST_CASE("P20: Invalid write input - unsupported dtype", "[pbt][p20][invalid_wr
 }
 
 // ===================================================================
-// Property Test P20c: Rank zero returns AMIO_ERR_INVALID_INPUT.
+// Property Test P20c: Negative rank returns AMIO_ERR_INVALID_INPUT.
 //
-// For any valid dtype: amio_write with shape.rank == 0 returns
+// For any valid dtype: amio_write with shape.rank == -1 returns
 // AMIO_ERR_INVALID_INPUT.
 // ===================================================================
 
-TEST_CASE("P20: Invalid write input - rank zero", "[pbt][p20][invalid_write][rank_zero]") {
-    auto result = rc::check("rank zero returns AMIO_ERR_INVALID_INPUT", []() {
+TEST_CASE("P20: Invalid write input - negative rank", "[pbt][p20][invalid_write][negative_rank]") {
+    auto result = rc::check("negative rank returns AMIO_ERR_INVALID_INPUT", []() {
         WriteTestContext ctx;
         RC_PRE(ctx.valid);
 
         auto dtype = *rc::gen::arbitrary<amio_dtype_t>();
 
-        // Shape with rank = 0.
+        // Shape with negative rank.
         amio_shape_t shape = {};
-        shape.rank = 0;
+        shape.rank = -1;
 
         std::vector<uint8_t> dummy(64, 0xAB);
 

@@ -418,6 +418,16 @@ void Zarr_Driver::open_write(const conf::Config &config) {
     attributes_ = parse_dataset_attributes(config);
 
 #ifdef AMIO_HAS_TENSORSTORE
+    for (const auto &kv : attributes_.global.items) {
+        if (!std::holds_alternative<std::monostate>(kv.second.typed))
+            throw std::runtime_error("TensorStore Zarr does not preserve explicitly typed attributes");
+    }
+    for (const auto &variable : attributes_.per_variable) {
+        for (const auto &kv : variable.second.items) {
+            if (!std::holds_alternative<std::monostate>(kv.second.typed))
+                throw std::runtime_error("TensorStore Zarr does not preserve explicitly typed attributes");
+        }
+    }
     // Build TensorStore JSON spec for Zarr v3 with sharding.
     nlohmann::json spec;
     spec["driver"] = "zarr3";

@@ -83,6 +83,9 @@ class NetCDF_Driver : public Backend_Driver {
     bool supports_region_writes() const noexcept override {
         return true;
     }
+    bool supports_scalar_variables() const noexcept override {
+        return true;
+    }
     bool supports_write_schema_preparation() const noexcept override {
         return true;
     }
@@ -130,6 +133,9 @@ class NetCDF_Driver : public Backend_Driver {
      * nullopt if absent, non-numeric, or the driver is not open for reading.
      */
     std::optional<double> get_numeric_attribute(const std::string &var_name, const std::string &attr_name) override;
+    std::optional<DimensionInfo> get_dimension(const std::string &name) override;
+    std::optional<std::vector<DimensionInfo>> get_variable_dimensions(const std::string &name) override;
+    std::optional<AttributeInfo> get_attribute_info(const std::string &var_name, const std::string &attr_name) override;
 
     /** Open one immutable native file for a logical step and define its sealed schema. */
     void open_step_write(const std::string &path, const Schema &schema, double model_time);

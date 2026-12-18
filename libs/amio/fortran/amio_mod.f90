@@ -68,6 +68,8 @@ module amio_mod
     public :: AMIO_DTYPE_U16
     public :: AMIO_DTYPE_U32
     public :: AMIO_DTYPE_U64
+    public :: AMIO_ATTR_F32, AMIO_ATTR_F64, AMIO_ATTR_I8, AMIO_ATTR_I16, AMIO_ATTR_I32, AMIO_ATTR_I64
+    public :: AMIO_ATTR_U8, AMIO_ATTR_U16, AMIO_ATTR_U32, AMIO_ATTR_U64, AMIO_ATTR_TEXT, AMIO_ATTR_STRING
 
     ! Derived types
     public :: amio_write_region_t, amio_write_region
@@ -84,6 +86,7 @@ module amio_mod
     public :: amio_close_dataset
     public :: amio_write
     public :: amio_read
+    public :: amio_get_dimension_length, amio_get_variable_rank, amio_get_variable_dimension, amio_get_attribute_info
     public :: amio_flush
     public :: amio_close
     public :: amio_wait
@@ -211,6 +214,9 @@ module amio_mod
     integer(c_int), parameter :: AMIO_DTYPE_U16 = 7
     integer(c_int), parameter :: AMIO_DTYPE_U32 = 8
     integer(c_int), parameter :: AMIO_DTYPE_U64 = 9
+    integer(c_int), parameter :: AMIO_ATTR_F32 = 0, AMIO_ATTR_F64 = 1, AMIO_ATTR_I8 = 2, AMIO_ATTR_I16 = 3
+    integer(c_int), parameter :: AMIO_ATTR_I32 = 4, AMIO_ATTR_I64 = 5, AMIO_ATTR_U8 = 6, AMIO_ATTR_U16 = 7
+    integer(c_int), parameter :: AMIO_ATTR_U32 = 8, AMIO_ATTR_U64 = 9, AMIO_ATTR_TEXT = 10, AMIO_ATTR_STRING = 11
 
     ! ---------------------------------------------------------------
     ! Derived types matching C structs (bind(C))
@@ -788,6 +794,43 @@ module amio_mod
             type(c_ptr), intent(out) :: out_io
             integer(c_int32_t) :: status
         end function amio_write
+
+        function amio_get_dimension_length(dataset, dim_name, length) result(status) bind(C, name="amio_get_dimension_length")
+            import :: c_ptr, c_char, c_int32_t, c_int64_t
+            type(c_ptr), value :: dataset
+            character(kind=c_char), intent(in) :: dim_name(*)
+            integer(c_int64_t), intent(out) :: length
+            integer(c_int32_t) :: status
+        end function amio_get_dimension_length
+
+        function amio_get_variable_rank(dataset, var_name, rank) result(status) bind(C, name="amio_get_variable_rank")
+            import :: c_ptr, c_char, c_int32_t, c_size_t
+            type(c_ptr), value :: dataset
+            character(kind=c_char), intent(in) :: var_name(*)
+            integer(c_size_t), intent(out) :: rank
+            integer(c_int32_t) :: status
+        end function amio_get_variable_rank
+
+        function amio_get_variable_dimension(dataset, var_name, index, name, capacity, name_length, length) &
+            result(status) bind(C, name="amio_get_variable_dimension")
+            import :: c_ptr, c_char, c_int32_t, c_int64_t, c_size_t
+            type(c_ptr), value :: dataset, name
+            character(kind=c_char), intent(in) :: var_name(*)
+            integer(c_size_t), value :: index, capacity
+            integer(c_size_t), intent(out) :: name_length
+            integer(c_int64_t), intent(out) :: length
+            integer(c_int32_t) :: status
+        end function amio_get_variable_dimension
+
+        function amio_get_attribute_info(dataset, var_name, attr_name, attr_type, count) &
+            result(status) bind(C, name="amio_get_attribute_info")
+            import :: c_ptr, c_char, c_int, c_int32_t, c_size_t
+            type(c_ptr), value :: dataset, var_name
+            character(kind=c_char), intent(in) :: attr_name(*)
+            integer(c_int), intent(out) :: attr_type
+            integer(c_size_t), intent(out) :: count
+            integer(c_int32_t) :: status
+        end function amio_get_attribute_info
 
         function amio_write_region(dataset, var_name, host_data, dtype, shape, &
                                    region, out_io) result(status) bind(C, name="amio_write_region")

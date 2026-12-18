@@ -35,12 +35,9 @@
 //
 // Typing
 // ------
-// Attribute values are captured both as their original string form and
-// as a parsed numeric form when the string parses as a number.  This
-// lets a driver emit `_FillValue` / `scale_factor` / `add_offset` as a
-// numeric netCDF attribute (matching the variable's type where it
-// matters) while still supporting free-form text attributes such as
-// `units` or `standard_name`.
+// Legacy scalar values retain their original text and parsed numeric form.
+// Explicitly typed maps preserve exact numeric element types, vectors and
+// text that happens to look numeric.
 
 #ifndef AMIO_SRC_DRIVERS_COMMON_VAR_ATTRIBUTES_HPP
 #define AMIO_SRC_DRIVERS_COMMON_VAR_ATTRIBUTES_HPP
@@ -48,6 +45,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace conf {
@@ -68,10 +66,15 @@ inline constexpr const char *kDefaultCFUGRIDConventions = "CF-1.10 UGRID-1.0";
 // 'e', or 'E').  Drivers may use the numeric form to emit a typed
 // attribute, or fall back to text.
 struct AttrValue {
+    using TypedValue =
+        std::variant<std::monostate, std::string, std::vector<std::string>, std::vector<std::int8_t>, std::vector<std::int16_t>, std::vector<std::int32_t>,
+                     std::vector<std::int64_t>, std::vector<std::uint8_t>, std::vector<std::uint16_t>, std::vector<std::uint32_t>,
+                     std::vector<std::uint64_t>, std::vector<float>, std::vector<double>>;
     std::string text;
     double number = 0.0;
     bool is_numeric = false;
     bool is_integer = false;
+    TypedValue typed;
 };
 
 // VarAttributes -- ordered attribute set for one variable.

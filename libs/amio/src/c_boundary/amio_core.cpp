@@ -678,12 +678,17 @@ static std::size_t dtype_element_size(amio_dtype_t dtype) noexcept {
 
 // ---------------------------------------------------------------
 // Helper: validate shape descriptor.
-// Returns true if the shape is valid (rank in [1,7], all extents
+// Returns true if the shape is valid (rank in [0,7], all extents
 // strictly positive).
 // ---------------------------------------------------------------
 static bool validate_shape(const amio_shape_t *shape) noexcept {
-    if (shape->rank < 1 || shape->rank > AMIO_MAX_RANK) {
+    if (shape->rank < 0 || shape->rank > AMIO_MAX_RANK) {
         return false;
+    }
+    if (shape->rank == 0) {
+        for (int i = 0; i < AMIO_MAX_RANK; ++i) {
+            if (shape->extents[i] != 0 || shape->strides[i] != 0) return false;
+        }
     }
     for (int32_t i = 0; i < shape->rank; ++i) {
         if (shape->extents[i] <= 0) {
@@ -771,7 +776,8 @@ amio_status_t prepare_write_schema(void *dataset_payload, const amio_write_varia
             for (std::size_t i = 0; i < variable_count; ++i) {
                 const auto &input = variables[i];
                 if (input.struct_size < sizeof(amio_write_variable_t) || input.version != AMIO_WRITE_VARIABLE_VERSION || input.reserved[0] != 0 ||
-                    input.reserved[1] != 0 || input.name == nullptr || input.rank == 0 || input.rank > AMIO_MAX_RANK ||
+                    input.reserved[1] != 0 || input.name == nullptr || input.rank > AMIO_MAX_RANK ||
+                    (input.rank == 0 && !record->driver->supports_scalar_variables()) ||
                     input.dtype > AMIO_DTYPE_U64 || dtype_element_size(static_cast<amio_dtype_t>(input.dtype)) == 0) {
                     local_status = AMIO_ERR_INVALID_INPUT;
                     break;
@@ -885,12 +891,13 @@ amio_status_t write(void *dataset_payload, const char *var_name, const void *hos
         return AMIO_ERR_INVALID_INPUT;
     }
 
-    // Invalid shape check (rank 0, zero/negative extents).
+    // Invalid shape check (zero/negative extents or unsupported scalar).
     if (!validate_shape(shape)) {
         return AMIO_ERR_INVALID_INPUT;
     }
 
     if (record->mode != AMIO_MODE_WRITE) return AMIO_ERR_INVALID_INPUT;
+    if (shape->rank == 0 && (!record->driver || !record->driver->supports_scalar_variables() || region)) return AMIO_ERR_INVALID_INPUT;
 
     if (region) {
         if (!record->driver || !record->driver->supports_region_writes() || region->rank != shape->rank) return AMIO_ERR_INVALID_INPUT;
@@ -1146,7 +1153,8 @@ amio_status_t write_region_batch(void *dataset_payload, const amio_region_write_
                 for (std::size_t i = 0; i < write_count; ++i) {
                     const auto &input = writes[i];
                     if (input.var_name == nullptr || input.host_data == nullptr || input.shape == nullptr || input.region == nullptr ||
-                        dtype_element_size(input.dtype) == 0 || !validate_shape(input.shape) || input.region->rank != input.shape->rank) {
+                        dtype_element_size(input.dtype) == 0 || !validate_shape(input.shape) || input.shape->rank == 0 ||
+                        input.region->rank != input.shape->rank) {
                         local_status = AMIO_ERR_INVALID_INPUT;
                         break;
                     }
@@ -1371,6 +1379,7 @@ static amio_status_t validate_bbox(const amio_bbox_t *b, const amio_shape_t &sha
         // No Bounding_Box -- full read (Req 12, full-read case).
         return AMIO_OK;
     }
+    if (shape.rank == 0) return AMIO_ERR_INVALID_INPUT;
     if (b->rank != shape.rank) {
         // Rank mismatch (Req 12.2).
         return AMIO_ERR_INVALID_INPUT;
@@ -1544,6 +1553,57 @@ amio_status_t get_var_attribute_double(void *dataset_payload, const char *var_na
     }
 
     *out_value = *value;
+    return AMIO_OK;
+}
+
+amio_status_t get_dimension_length(void *dataset_payload, const char *name, std::int64_t *out_length) {
+    auto *record = static_cast<DatasetRecord *>(dataset_payload);
+    if (!name || !*name || !out_length || record->mode != AMIO_MODE_READ) return AMIO_ERR_INVALID_INPUT;
+    if (!record->driver) return AMIO_ERR_BACKEND_FAILURE;
+    auto dimension = record->driver->get_dimension(name);
+    if (!dimension) return AMIO_ERR_BACKEND_FAILURE;
+    *out_length = dimension->length;
+    return AMIO_OK;
+}
+
+amio_status_t get_variable_rank(void *dataset_payload, const char *name, std::size_t *out_rank) {
+    auto *record = static_cast<DatasetRecord *>(dataset_payload);
+    if (!name || !*name || !out_rank || record->mode != AMIO_MODE_READ) return AMIO_ERR_INVALID_INPUT;
+    if (!record->driver) return AMIO_ERR_BACKEND_FAILURE;
+    auto dimensions = record->driver->get_variable_dimensions(name);
+    if (!dimensions) return AMIO_ERR_BACKEND_FAILURE;
+    *out_rank = dimensions->size();
+    return AMIO_OK;
+}
+
+amio_status_t get_variable_dimension(void *dataset_payload, const char *name, std::size_t index, char *out_name, std::size_t capacity,
+                                     std::size_t *out_name_length, std::int64_t *out_length) {
+    auto *record = static_cast<DatasetRecord *>(dataset_payload);
+    if (!name || !*name || !out_name_length || !out_length || (!out_name && capacity) || record->mode != AMIO_MODE_READ)
+        return AMIO_ERR_INVALID_INPUT;
+    if (!record->driver) return AMIO_ERR_BACKEND_FAILURE;
+    auto dimensions = record->driver->get_variable_dimensions(name);
+    if (!dimensions) return AMIO_ERR_BACKEND_FAILURE;
+    if (index >= dimensions->size()) return AMIO_ERR_INVALID_INPUT;
+    const auto &dimension = (*dimensions)[index];
+    *out_name_length = dimension.name.size();
+    *out_length = dimension.length;
+    if (out_name) {
+        if (capacity <= dimension.name.size()) return AMIO_ERR_BUFFER_TOO_SMALL;
+        std::memcpy(out_name, dimension.name.c_str(), dimension.name.size() + 1);
+    }
+    return AMIO_OK;
+}
+
+amio_status_t get_attribute_info(void *dataset_payload, const char *var_name, const char *attr_name, amio_stored_attribute_type_t *out_type,
+                                 std::size_t *out_count) {
+    auto *record = static_cast<DatasetRecord *>(dataset_payload);
+    if (!attr_name || !*attr_name || !out_type || !out_count || record->mode != AMIO_MODE_READ) return AMIO_ERR_INVALID_INPUT;
+    if (!record->driver) return AMIO_ERR_BACKEND_FAILURE;
+    auto info = record->driver->get_attribute_info(var_name ? var_name : "", attr_name);
+    if (!info) return AMIO_ERR_BACKEND_FAILURE;
+    *out_type = info->type;
+    *out_count = info->count;
     return AMIO_OK;
 }
 

@@ -927,6 +927,17 @@ set_tests_properties(unit.lifecycle_grib2 PROPERTIES LABELS "unit;lifecycle;grib
 # to-end and reads the produced store back with netCDF-c to assert the written attributes.  Only built when netCDF is available and the build is in
 # NCZarr fallback mode (the serial nc_create path needs no MPI).
 # ####################################################################################################################################################
+add_executable(test_attribute_parser test_attribute_parser.cpp ${CMAKE_SOURCE_DIR}/src/drivers/common/var_attributes.cpp)
+target_include_directories(test_attribute_parser PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_attribute_parser PRIVATE HELM::CONF)
+add_test(NAME unit.attribute_parser COMMAND test_attribute_parser)
+set_tests_properties(unit.attribute_parser PROPERTIES LABELS "unit;conventions;attributes" TIMEOUT 30)
+
+add_executable(test_metadata_fortran test_metadata_fortran.f90)
+target_link_libraries(test_metadata_fortran PRIVATE AMIO::amio_fortran)
+add_test(NAME unit.metadata_fortran COMMAND test_metadata_fortran)
+set_tests_properties(unit.metadata_fortran PROPERTIES LABELS "unit;metadata;fortran" TIMEOUT 30)
+
 if(netCDF_FOUND AND NOT AMIO_HAS_TENSORSTORE)
     add_executable(
         test_cf_attributes
@@ -959,6 +970,16 @@ endif()
 # Validates: Req 9.1, 9.2, 9.3, 9.4 (NetCDF-4 read end-to-end).
 # ####################################################################################################################################################
 if(netCDF_FOUND AND MPI_C_FOUND)
+    add_executable(test_netcdf_metadata test_netcdf_metadata.cpp)
+    target_link_libraries(test_netcdf_metadata PRIVATE AMIO::amio_core MPI::MPI_C)
+    if(AMIO_NETCDF_PAR_LIB)
+        target_link_libraries(test_netcdf_metadata PRIVATE ${AMIO_NETCDF_PAR_LIB})
+    else()
+        target_link_libraries(test_netcdf_metadata PRIVATE netCDF::netcdf)
+    endif()
+    add_test(NAME unit.netcdf_metadata COMMAND test_netcdf_metadata)
+    set_tests_properties(unit.netcdf_metadata PROPERTIES LABELS "unit;netcdf4;metadata" TIMEOUT 120)
+
     add_executable(
         test_read_netcdf4
         test_read_netcdf4.cpp ${CMAKE_SOURCE_DIR}/src/drivers/netcdf/netcdf_driver.cpp ${CMAKE_SOURCE_DIR}/src/drivers/netcdf/netcdf_steps.cpp
@@ -1088,6 +1109,7 @@ if(netCDF_FOUND AND g2c_FOUND AND MPI_C_FOUND)
     set(_amio_mixed_sources
         test_read_mixed_format.cpp
         ${CMAKE_SOURCE_DIR}/src/drivers/netcdf/netcdf_driver.cpp
+        ${CMAKE_SOURCE_DIR}/src/drivers/netcdf/netcdf_steps.cpp
         ${CMAKE_SOURCE_DIR}/src/drivers/grib2/grib2_driver.cpp
         ${CMAKE_SOURCE_DIR}/src/drivers/grib2/grib2_steps.cpp
         ${CMAKE_SOURCE_DIR}/src/drivers/common/var_attributes.cpp

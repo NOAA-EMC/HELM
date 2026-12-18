@@ -29,6 +29,8 @@
 #include <netcdf_meta.h>
 #include <netcdf_par.h>
 
+#include "drivers/common/netcdf_attributes.hpp"
+
 extern MPI_Comm g_amio_parent_comm;
 #endif
 
@@ -38,6 +40,7 @@ extern MPI_Comm g_amio_parent_comm;
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -73,6 +76,7 @@ static void nc_write_attributes(int ncid, int varid, const VarAttributes &attrs,
         const std::string &name = kv.first;
         const AttrValue &val = kv.second;
 
+        if (write_typed_netcdf_attribute(ncid, varid, name, val, var_nc_type)) continue;
         if (val.is_numeric) {
             if (name == "_FillValue" && varid != NC_GLOBAL && var_nc_type != NC_NAT) {
                 // Emit _FillValue in the variable's own type (CF rule).
@@ -88,12 +92,12 @@ static void nc_write_attributes(int ncid, int varid, const VarAttributes &attrs,
                         continue;
                     }
                     case NC_INT: {
-                        int i = static_cast<int>(val.number);
+                        int i = checked_legacy_attribute_integer<int>(val);
                         nc_check(nc_put_att_int(ncid, varid, name.c_str(), NC_INT, 1, &i), "nc_put_att_int('" + name + "')");
                         continue;
                     }
                     case NC_INT64: {
-                        long long ll = static_cast<long long>(val.number);
+                        long long ll = checked_legacy_attribute_integer<long long>(val);
                         nc_check(nc_put_att_longlong(ncid, varid, name.c_str(), NC_INT64, 1, &ll), "nc_put_att_longlong('" + name + "')");
                         continue;
                     }
@@ -103,7 +107,7 @@ static void nc_write_attributes(int ncid, int varid, const VarAttributes &attrs,
             }
 
             if (val.is_integer) {
-                long long ll = static_cast<long long>(val.number);
+                long long ll = checked_legacy_attribute_integer<long long>(val);
                 nc_check(nc_put_att_longlong(ncid, varid, name.c_str(), NC_INT64, 1, &ll), "nc_put_att_longlong('" + name + "')");
             } else {
                 double d = val.number;
@@ -327,7 +331,6 @@ void NetCDF_Driver::open_write(const conf::Config &config) {
             if (node.kind() != conf::Node_Kind::Sequence)
                 throw std::runtime_error("NetCDF_Driver: explicit dimensions must be a sequence for '" + name + "'");
             auto dimensions = node.as_string_list();
-            if (dimensions.empty()) throw std::runtime_error("NetCDF_Driver: variable dimension list must not be empty");
             for (const auto &dimension : dimensions) {
                 if (dimension.empty() || dimension.size() > NC_MAX_NAME) throw std::runtime_error("NetCDF_Driver: invalid explicit dimension name");
             }
@@ -402,11 +405,16 @@ void NetCDF_Driver::open_write(const conf::Config &config) {
     // Write the global CF/UGRID `Conventions` attribute plus any extra
     // global attributes declared in the manifest.  The file is in
     // define mode immediately after nc_create_par.
-    {
+    try {
         const std::string &conv = attributes_.conventions;
         nc_check(nc_put_att_text(ncid_, NC_GLOBAL, "Conventions", conv.size(), conv.c_str()), "nc_put_att_text(Conventions)");
         nc_write_attributes(ncid_, NC_GLOBAL, attributes_.global, NC_NAT);
         global_attrs_written_ = true;
+    } catch (const std::exception &) {
+        const int abort_status = nc_abort(ncid_);
+        ncid_ = -1;
+        if (abort_status != NC_NOERR) std::cerr << "NetCDF_Driver: abort after attribute failure: " << nc_strerror(abort_status) << std::endl;
+        throw;
     }
 
     is_open_ = true;
@@ -497,7 +505,7 @@ void NetCDF_Driver::prepare_write_schema(const std::vector<VarMeta> &schema) {
     std::unordered_map<std::string, PreparedVariable> prepared;
     prepared.reserve(schema.size());
     for (const auto &meta : schema) {
-        if (meta.name.empty() || meta.shape.rank < 1 || meta.shape.rank > AMIO_MAX_RANK || meta.write_region.rank != meta.shape.rank)
+        if (meta.name.empty() || meta.shape.rank < 0 || meta.shape.rank > AMIO_MAX_RANK || meta.write_region.rank != meta.shape.rank)
             throw std::runtime_error("NetCDF_Driver::prepare_write_schema: invalid variable metadata");
         if (prepared.contains(meta.name)) throw std::runtime_error("NetCDF_Driver::prepare_write_schema: duplicate variable '" + meta.name + "'");
         int existing_varid = -1;
@@ -531,13 +539,13 @@ int NetCDF_Driver::define_variable_in_define_mode(const VarMeta &meta) {
 #ifdef AMIO_HAS_NETCDF
     std::vector<int> dimids(meta.shape.rank);
     int status = NC_NOERR;
+    const auto explicit_axes = variable_dimensions_.find(meta.name);
+    if (explicit_axes != variable_dimensions_.end() && explicit_axes->second.size() != static_cast<std::size_t>(meta.shape.rank))
+        throw std::runtime_error("NetCDF_Driver: explicit dimension count differs from rank for '" + meta.name + "'");
 
     for (int32_t d = 0; d < meta.shape.rank; ++d) {
         const auto target_len = static_cast<std::size_t>(meta.write_region.rank ? meta.write_region.global_extents[d] : meta.shape.extents[d]);
-        const auto explicit_axes = variable_dimensions_.find(meta.name);
         if (explicit_axes != variable_dimensions_.end()) {
-            if (explicit_axes->second.size() != static_cast<std::size_t>(meta.shape.rank))
-                throw std::runtime_error("NetCDF_Driver: explicit dimension count differs from rank for '" + meta.name + "'");
             const auto &name = explicit_axes->second[d];
             const bool unlimited = unlimited_dimensions_.contains(name);
             status = nc_inq_dimid(ncid_, name.c_str(), &dimids[d]);
@@ -664,7 +672,7 @@ int NetCDF_Driver::define_variable_in_define_mode(const VarMeta &meta) {
         nc_write_attributes(ncid_, varid, *var_attrs, nc_type);
     }
 
-    if (!active_codec_.empty()) {
+    if (!active_codec_.empty() && meta.shape.rank > 0) {
         status = nc_def_var_deflate(ncid_, varid, 1, 1, 4);
         nc_check(status, "nc_def_var_deflate('" + meta.name + "')");
     }
@@ -742,8 +750,8 @@ void NetCDF_Driver::write(const StagingBuffer &src, const VarMeta &meta) {
     }
 
     // Write the data from the staging buffer using collective I/O.
-    status = nc_put_vara(ncid_, varid, start.data(), count.data(), src.data);
-    nc_check(status, "nc_put_vara('" + meta.name + "')");
+    status = meta.shape.rank == 0 ? nc_put_var(ncid_, varid, src.data) : nc_put_vara(ncid_, varid, start.data(), count.data(), src.data);
+    nc_check(status, "write variable '" + meta.name + "'");
 
 #else
     (void)src;
@@ -852,7 +860,10 @@ void NetCDF_Driver::read(StagingBuffer &dst, const VarMeta &meta, std::int64_t t
         }
     }
 
-    if (has_strides) {
+    if (ndims == 0) {
+        status = nc_get_var(ncid_, varid, dst.data);
+        nc_check(status, "nc_get_var('" + meta.name + "')");
+    } else if (has_strides) {
         status = nc_get_vars(ncid_, varid, start.data(), count.data(), strides.data(), dst.data);
         nc_check(status, "nc_get_vars('" + meta.name + "')");
     } else {
@@ -1223,6 +1234,70 @@ bool nc_type_to_dtype(int nc_type, amio_dtype_t &out) {
 }  // namespace
 #endif  // AMIO_HAS_NETCDF
 
+std::optional<DimensionInfo> NetCDF_Driver::get_dimension(const std::string &name) {
+    std::lock_guard<std::mutex> lock(netcdf_mutex());
+    if (!is_open_ || is_write_mode_) return std::nullopt;
+#ifdef AMIO_HAS_NETCDF
+    int id = -1;
+    std::size_t length = 0;
+    if (nc_inq_dimid(ncid_, name.c_str(), &id) != NC_NOERR || nc_inq_dimlen(ncid_, id, &length) != NC_NOERR) return std::nullopt;
+    if (length > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+        throw std::runtime_error("NetCDF dimension length exceeds INT64_MAX");
+    return DimensionInfo{name, static_cast<std::int64_t>(length)};
+#else
+    (void)name;
+    return std::nullopt;
+#endif
+}
+
+std::optional<std::vector<DimensionInfo>> NetCDF_Driver::get_variable_dimensions(const std::string &name) {
+    std::lock_guard<std::mutex> lock(netcdf_mutex());
+    if (!is_open_ || is_write_mode_) return std::nullopt;
+#ifdef AMIO_HAS_NETCDF
+    int varid = -1;
+    int rank = 0;
+    if (nc_inq_varid(ncid_, name.c_str(), &varid) != NC_NOERR || nc_inq_varndims(ncid_, varid, &rank) != NC_NOERR || rank < 0)
+        return std::nullopt;
+    std::vector<int> ids(static_cast<std::size_t>(rank));
+    if (rank && nc_inq_vardimid(ncid_, varid, ids.data()) != NC_NOERR) return std::nullopt;
+    std::vector<DimensionInfo> dimensions;
+    dimensions.reserve(ids.size());
+    for (int id : ids) {
+        char dim_name[NC_MAX_NAME + 1] = {};
+        std::size_t length = 0;
+        if (nc_inq_dim(ncid_, id, dim_name, &length) != NC_NOERR) return std::nullopt;
+        if (length > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+            throw std::runtime_error("NetCDF dimension length exceeds INT64_MAX");
+        dimensions.push_back({dim_name, static_cast<std::int64_t>(length)});
+    }
+    return dimensions;
+#else
+    (void)name;
+    return std::nullopt;
+#endif
+}
+
+std::optional<AttributeInfo> NetCDF_Driver::get_attribute_info(const std::string &var_name, const std::string &attr_name) {
+    std::lock_guard<std::mutex> lock(netcdf_mutex());
+    if (!is_open_ || is_write_mode_) return std::nullopt;
+#ifdef AMIO_HAS_NETCDF
+    int varid = NC_GLOBAL;
+    if (!var_name.empty() && nc_inq_varid(ncid_, var_name.c_str(), &varid) != NC_NOERR) return std::nullopt;
+    nc_type type = NC_NAT;
+    std::size_t count = 0;
+    if (nc_inq_att(ncid_, varid, attr_name.c_str(), &type, &count) != NC_NOERR) return std::nullopt;
+    if (type == NC_CHAR) return AttributeInfo{AMIO_ATTR_TEXT, count};
+    if (type == NC_STRING) return AttributeInfo{AMIO_ATTR_STRING, count};
+    amio_dtype_t dtype{};
+    if (!nc_type_to_dtype(type, dtype)) return std::nullopt;
+    return AttributeInfo{static_cast<amio_stored_attribute_type_t>(dtype), count};
+#else
+    (void)var_name;
+    (void)attr_name;
+    return std::nullopt;
+#endif
+}
+
 std::optional<std::string> NetCDF_Driver::get_text_attribute(const std::string &var_name, const std::string &attr_name) {
     std::lock_guard<std::mutex> lock(netcdf_mutex());
     if (!is_open_ || is_write_mode_) {
@@ -1343,11 +1418,11 @@ VariableInfo NetCDF_Driver::describe_variable(const std::string &name) {
     // Rank + dimension ids.
     int ndims = 0;
     status = nc_inq_varndims(ncid_, varid, &ndims);
-    if (status != NC_NOERR || ndims < 1 || ndims > AMIO_MAX_RANK) {
+    if (status != NC_NOERR || ndims < 0 || ndims > AMIO_MAX_RANK) {
         return info;
     }
     std::vector<int> dimids(static_cast<std::size_t>(ndims), -1);
-    status = nc_inq_vardimid(ncid_, varid, dimids.data());
+    status = ndims == 0 ? NC_NOERR : nc_inq_vardimid(ncid_, varid, dimids.data());
     if (status != NC_NOERR) {
         return info;
     }
@@ -1477,7 +1552,7 @@ VariableInfo NetCDF_Driver::describe_variable(const std::string &name) {
         shape_start = 0;
         reported_rank = ndims;
     }
-    if (reported_rank < 1 || reported_rank > AMIO_MAX_RANK) {
+    if (reported_rank < 0 || reported_rank > AMIO_MAX_RANK) {
         return info;
     }
 
