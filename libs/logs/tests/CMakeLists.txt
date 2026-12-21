@@ -30,7 +30,16 @@ if(NOT rapidcheck_FOUND)
     # Disable RapidCheck tests/examples to speed up the build.
     set(RC_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
     set(RC_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(RC_ENABLE_GTEST ON CACHE BOOL
+        "Enable RapidCheck_GTest integration" FORCE)
     FetchContent_MakeAvailable(rapidcheck)
+endif()
+
+if(NOT TARGET rapidcheck_gtest)
+  # Installed RapidCheck packages do not always export the header-only gtest
+  # extra as its own target; the extras headers ship with the install.
+  add_library(rapidcheck_gtest INTERFACE)
+  target_link_libraries(rapidcheck_gtest INTERFACE rapidcheck)
 endif()
 
 # ─── MPI test runner ─────────────────────────────────────────────────────────
@@ -40,6 +49,13 @@ if(NOT MPIEXEC_EXECUTABLE)
     set(MPIEXEC_EXECUTABLE "${MPIEXEC}")
 endif()
 set(LOGS_MPI_TEST_NUMPROCS 4 CACHE STRING "Number of MPI ranks for LOGS tests")
+
+set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
+
+set(LOGS_SERIAL_TEST_MPI_LAUNCHER
+    "${MPIEXEC_EXECUTABLE};${MPIEXEC_NUMPROC_FLAG};1;${MPIEXEC_PREFLAGS}")
+set(LOGS_PARALLEL_TEST_MPI_LAUNCHER
+    "${MPIEXEC_EXECUTABLE};${MPIEXEC_NUMPROC_FLAG};${LOGS_MPI_TEST_NUMPROCS};${MPIEXEC_PREFLAGS}")
 
 # ─── Helper: add a LOGS unit test ────────────────────────────────────────────
 # Usage: logs_add_unit_test(NAME <name> SOURCES <src...> [MPI])
@@ -51,7 +67,6 @@ function(logs_add_unit_test)
         PRIVATE
             logs
             GTest::gtest_main
-            MPI::MPI_CXX
     )
     target_include_directories(${ARG_NAME}
         PRIVATE
@@ -59,13 +74,21 @@ function(logs_add_unit_test)
     )
 
     if(ARG_MPI AND MPIEXEC_EXECUTABLE)
+        target_link_libraries(${ARG_NAME} PRIVATE MPI::MPI_CXX)
+        set_target_properties(
+          ${target}
+          PROPERTIES
+            TEST_LAUNCHER "${LOGS_PARALLEL_TEST_MPI_LAUNCHER}"
+        )
         add_test(
             NAME ${ARG_NAME}
-            COMMAND ${MPIEXEC_EXECUTABLE} -np ${LOGS_MPI_TEST_NUMPROCS}
-                    $<TARGET_FILE:${ARG_NAME}>
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${LOGS_MPI_TEST_NUMPROCS}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${ARG_NAME}> ${MPIEXEC_POSTFLAGS}
         )
+        set_tests_properties("${ARG_NAME}" PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS "MPI;unit")
     else()
         add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+        set_tests_properties(${ARG_NAME} PROPERTIES LABELS unit)
     endif()
 endfunction()
 
@@ -79,8 +102,8 @@ function(logs_add_property_test)
         PRIVATE
             logs
             GTest::gtest_main
+            rapidcheck_gtest
             rapidcheck
-            MPI::MPI_CXX
     )
     target_include_directories(${ARG_NAME}
         PRIVATE
@@ -88,20 +111,28 @@ function(logs_add_property_test)
     )
 
     if(ARG_MPI AND MPIEXEC_EXECUTABLE)
+        target_link_libraries(${ARG_NAME} PRIVATE MPI::MPI_CXX)
+        set_target_properties(
+          ${target}
+          PROPERTIES
+            TEST_LAUNCHER
+            "${MPIEXEC_EXECUTABLE};${MPIEXEC_NUMPROC_FLAG};${LOGS_MPI_TEST_NUMPROCS};${MPIEXEC_PREFLAGS}"
+        )
         add_test(
             NAME ${ARG_NAME}
-            COMMAND ${MPIEXEC_EXECUTABLE} -np ${LOGS_MPI_TEST_NUMPROCS}
-                    $<TARGET_FILE:${ARG_NAME}>
+            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${LOGS_MPI_TEST_NUMPROCS}
+                    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${ARG_NAME}> ${MPIEXEC_POSTFLAGS}
         )
+        set_tests_properties(${ARG_NAME} PROPERTIES PROCESSORS "${LOGS_MPI_TEST_NUMPROCS}" LABELS "MPI;property")
     else()
         add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+        set_tests_properties(${ARG_NAME} PROPERTIES LABELS property)
     endif()
 endfunction()
 
 # ─── Unit Tests ──────────────────────────────────────────────────────────────
 set(LOGS_UNIT_TESTS
     test_severity
-    test_rank_stamping
     test_filtering
     test_consolidation
     test_synchronized_abort
@@ -119,39 +150,46 @@ foreach(test_name IN LISTS LOGS_UNIT_TESTS)
         logs_add_unit_test(
             NAME ${test_name}
             SOURCES ${_src}
-            MPI
         )
     endif()
 endforeach()
 
+logs_add_unit_test(
+    NAME test_rank_stamping
+    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/test_rank_stamping.cpp"
+    MPI
+)
+
+
 # test_sinks uses RapidCheck for property-based lifecycle verification.
 if(TARGET test_sinks)
-    target_link_libraries(test_sinks PRIVATE rapidcheck)
+    target_link_libraries(test_sinks PRIVATE rapidcheck_gtest rapidcheck)
 endif()
 
 # test_scoped_context uses RapidCheck for property-based context capture tests.
 if(TARGET test_scoped_context)
-    target_link_libraries(test_scoped_context PRIVATE rapidcheck)
+    target_link_libraries(test_scoped_context PRIVATE rapidcheck_gtest rapidcheck)
 endif()
 
 # test_stack_trace uses RapidCheck for property-based stack-trace attachment test.
 if(TARGET test_stack_trace)
-    target_link_libraries(test_stack_trace PRIVATE rapidcheck)
+    target_link_libraries(test_stack_trace PRIVATE rapidcheck_gtest rapidcheck)
 endif()
 
 # test_exception_boundary uses RapidCheck for property-based exception boundary tests.
 if(TARGET test_exception_boundary)
     target_link_libraries(test_exception_boundary PRIVATE rapidcheck)
+    set_tests_properties(test_exception_boundary PROPERTIES PROCESSORS 4)
 endif()
 
 # test_consolidation uses RapidCheck for property-based consolidation tests.
 if(TARGET test_consolidation)
-    target_link_libraries(test_consolidation PRIVATE rapidcheck)
+    target_link_libraries(test_consolidation PRIVATE rapidcheck_gtest rapidcheck)
 endif()
 
 # test_synchronized_abort uses RapidCheck for property-based abort tests.
 if(TARGET test_synchronized_abort)
-    target_link_libraries(test_synchronized_abort PRIVATE rapidcheck)
+    target_link_libraries(test_synchronized_abort PRIVATE rapidcheck_gtest rapidcheck)
     # Link the MPI interposition source for spy-based abort verification (Task 21.4).
     target_sources(test_synchronized_abort PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/mpi_interposition.cpp
@@ -165,22 +203,13 @@ if(TARGET test_rank_stamping)
     list(REMOVE_ITEM _libs GTest::gtest_main)
     list(APPEND _libs GTest::gtest)
     set_target_properties(test_rank_stamping PROPERTIES LINK_LIBRARIES "${_libs}")
-endif()
-
-# prop_rank_stamping provides its own main() for MPI_Init_thread/MPI_Finalize.
-# Replace gtest_main with gtest (no default main).
-if(TARGET prop_rank_stamping)
-    get_target_property(_libs prop_rank_stamping LINK_LIBRARIES)
-    list(REMOVE_ITEM _libs GTest::gtest_main)
-    list(APPEND _libs GTest::gtest)
-    set_target_properties(prop_rank_stamping PROPERTIES LINK_LIBRARIES "${_libs}")
+    set_tests_properties(test_rank_stamping PROPERTIES PROCESSES 16)
 endif()
 
 # ─── Property Tests (RapidCheck) ─────────────────────────────────────────────
 set(LOGS_PROPERTY_TESTS
     test_log_record
     prop_severity_ordering
-    prop_rank_stamping
     prop_filtering
     prop_consolidation
     prop_rank_range
@@ -196,10 +225,24 @@ foreach(test_name IN LISTS LOGS_PROPERTY_TESTS)
         logs_add_property_test(
             NAME ${test_name}
             SOURCES ${_src}
-            MPI
         )
     endif()
 endforeach()
+
+logs_add_property_test(
+    NAME prop_rank_stamping
+    SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/prop_rank_stamping.cpp"
+    MPI
+)
+
+# prop_rank_stamping provides its own main() for MPI_Init_thread/MPI_Finalize.
+# Replace gtest_main with gtest (no default main).
+if(TARGET prop_rank_stamping)
+    get_target_property(_libs prop_rank_stamping LINK_LIBRARIES)
+    list(REMOVE_ITEM _libs GTest::gtest_main)
+    list(APPEND _libs GTest::gtest)
+    set_target_properties(prop_rank_stamping PROPERTIES LINK_LIBRARIES "${_libs}")
+endif()
 
 # ─── Static Verification Tests ───────────────────────────────────────────────
 

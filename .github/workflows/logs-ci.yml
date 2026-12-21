@@ -77,7 +77,8 @@ jobs:
             rm -rf build-ci
             cmake -B build-ci -G Ninja \
               -DCMAKE_CXX_STANDARD=20 \
-              -DLOGS_BUILD_TESTING=ON
+              -DLOGS_BUILD_TESTING=ON \
+              -DMPIEXEC_PREFLAGS=--oversubscribe
             cmake --build build-ci --parallel $(nproc)
           '
 
