@@ -391,8 +391,9 @@ void NetCDF_Driver::open_write(const conf::Config &config) {
             use_parallel_ = true;
         }
     }
-#endif
+#else
     (void)serial_io;
+#endif
 
     // Create the file (R7.4 parallel mode or fallback sequential).
     int status;
