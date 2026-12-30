@@ -33,9 +33,11 @@
 // of the AMIO_API macro, not by build-flag handshakes.
 #define AMIO_BUILDING_LIBRARY 1
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <new>  // std::bad_alloc
 #include <type_traits>
@@ -43,6 +45,26 @@
 #include "amio/amio.h"
 #include "c_boundary/amio_core.hpp"
 #include "c_boundary/handle_table.hpp"
+
+extern "C" AMIO_API amio_status_t amio_stream_file(const char *path, amio_file_chunk_callback_t callback, void *user_data) {
+    if (path == nullptr || *path == '\0' || callback == nullptr) return AMIO_ERR_INVALID_INPUT;
+    try {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return AMIO_ERR_BACKEND_FAILURE;
+        std::array<char, 65536> buffer{};
+        while (input.read(buffer.data(), buffer.size()) || input.gcount() > 0) {
+            const auto status = callback(buffer.data(), static_cast<std::size_t>(input.gcount()), user_data);
+            if (status != AMIO_OK) return status;
+        }
+        return input.eof() && !input.bad() ? AMIO_OK : AMIO_ERR_BACKEND_FAILURE;
+    } catch (const std::exception &error) {
+        std::cerr << "[AMIO ERROR] file streaming failed: " << error.what() << std::endl;
+        return AMIO_ERR_BACKEND_FAILURE;
+    } catch (...) {
+        std::cerr << "[AMIO ERROR] file streaming failed: unknown exception" << std::endl;
+        return AMIO_ERR_BACKEND_FAILURE;
+    }
+}
 
 // The exception cordon translates any C++ exception thrown from
 // the private implementation into a documented AMIO_ERR_* code so
@@ -249,6 +271,39 @@ AMIO_API amio_status_t amio_describe(amio_dataset_handle dataset, const char *va
     }
     return kind_dispatch(dataset, HandleKind::Dataset,
                          [&](void *payload) -> amio_status_t { return amio::detail::describe(payload, var_name, out_shape, out_total_timesteps); });
+}
+
+AMIO_API amio_status_t amio_get_dimension_length(amio_dataset_handle dataset, const char *dim_name, int64_t *out_length) {
+    if (!dim_name || !out_length) return AMIO_ERR_INVALID_INPUT;
+    *out_length = 0;
+    return kind_dispatch(dataset, HandleKind::Dataset,
+                         [&](void *payload) { return amio::detail::get_dimension_length(payload, dim_name, out_length); });
+}
+
+AMIO_API amio_status_t amio_get_variable_rank(amio_dataset_handle dataset, const char *var_name, size_t *out_rank) {
+    if (!var_name || !out_rank) return AMIO_ERR_INVALID_INPUT;
+    *out_rank = 0;
+    return kind_dispatch(dataset, HandleKind::Dataset, [&](void *payload) { return amio::detail::get_variable_rank(payload, var_name, out_rank); });
+}
+
+AMIO_API amio_status_t amio_get_variable_dimension(amio_dataset_handle dataset, const char *var_name, size_t index, char *out_name,
+                                                   size_t name_capacity, size_t *out_name_length, int64_t *out_length) {
+    if (!var_name || !out_name_length || !out_length || (!out_name && name_capacity != 0)) return AMIO_ERR_INVALID_INPUT;
+    *out_name_length = 0;
+    *out_length = 0;
+    return kind_dispatch(dataset, HandleKind::Dataset, [&](void *payload) {
+        return amio::detail::get_variable_dimension(payload, var_name, index, out_name, name_capacity, out_name_length, out_length);
+    });
+}
+
+AMIO_API amio_status_t amio_get_attribute_info(amio_dataset_handle dataset, const char *var_name, const char *attr_name,
+                                               amio_stored_attribute_type_t *out_type, size_t *out_count) {
+    if (!attr_name || !out_type || !out_count) return AMIO_ERR_INVALID_INPUT;
+    *out_type = AMIO_ATTR_F32;
+    *out_count = 0;
+    return kind_dispatch(dataset, HandleKind::Dataset, [&](void *payload) {
+        return amio::detail::get_attribute_info(payload, var_name, attr_name, out_type, out_count);
+    });
 }
 
 AMIO_API amio_status_t amio_read(amio_dataset_handle dataset, const char *var_name, int64_t timestep, const amio_bbox_t *bbox,

@@ -141,6 +141,7 @@ struct DatasetRecord {
 
     std::unique_ptr<Backend_Driver> driver;
     std::int32_t mode = AMIO_MODE_WRITE;
+    bool serial_io = false;
     HandleTable::Token token = 0;
     std::uint64_t dataset_id = 0;
 
@@ -344,6 +345,12 @@ amio_status_t close_dataset(void *dataset_payload);
 // temporal records.  Lets a caller size a bounding box (and its record loop)
 // without the binary-search-over-amio_read probe it would otherwise need.
 amio_status_t describe(void *dataset_payload, const char *var_name, amio_shape_t *out_shape, std::int64_t *out_total_timesteps);
+amio_status_t get_dimension_length(void *dataset_payload, const char *name, std::int64_t *out_length);
+amio_status_t get_variable_rank(void *dataset_payload, const char *name, std::size_t *out_rank);
+amio_status_t get_variable_dimension(void *dataset_payload, const char *name, std::size_t index, char *out_name, std::size_t capacity,
+                                     std::size_t *out_name_length, std::int64_t *out_length);
+amio_status_t get_attribute_info(void *dataset_payload, const char *var_name, const char *attr_name, amio_stored_attribute_type_t *out_type,
+                                 std::size_t *out_count);
 
 /** @brief Validate and snapshot a write before dispatching backend work.
  * @param dataset_payload Validated DatasetRecord owned by the core.

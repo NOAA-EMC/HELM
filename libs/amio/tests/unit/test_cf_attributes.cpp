@@ -90,6 +90,8 @@ int main() {
                              "codec: blosc\n"
                              "global_attributes:\n"
                              "  title: AMIO CF/UGRID test\n"
+                             "  provenance_tag: fire-product-v1\n"
+                             "  contributors: {type: string, values: ['first', 'second']}\n"
                              "variables:\n"
                              "  t2m:\n"
                              "    attributes:\n"
@@ -97,6 +99,9 @@ int main() {
                              "      long_name: 2 metre temperature\n"
                              "      standard_name: air_temperature\n"
                              "      _FillValue: -9999.0\n"
+                             "      custom_label: fire-data\n"
+                             "      custom_count: 7\n"
+                             "      flag_values: {type: i8, values: [-1, 0, 1]}\n"
                              "  mesh:\n"
                              "    attributes:\n"
                              "      cf_role: mesh_topology\n"
@@ -163,6 +168,22 @@ int main() {
 
         // Extra global attribute.
         EXPECT_TRUE(read_text_att(ncid, NC_GLOBAL, "title") == "AMIO CF/UGRID test", "global title attribute");
+        EXPECT_TRUE(read_text_att(ncid, NC_GLOBAL, "provenance_tag") == "fire-product-v1", "arbitrary global attribute");
+        nc_type contributors_type = NC_NAT;
+        size_t contributors_count = 0;
+        EXPECT_TRUE(nc_inq_att(ncid, NC_GLOBAL, "contributors", &contributors_type, &contributors_count) == NC_NOERR &&
+                        contributors_type == NC_STRING && contributors_count == 2,
+                    "string vector attribute metadata");
+        char *contributors[2]{};
+        if (contributors_type == NC_STRING && contributors_count == 2) {
+            const int result = nc_get_att_string(ncid, NC_GLOBAL, "contributors", contributors);
+            EXPECT_TRUE(result == NC_NOERR, "string vector attribute read");
+            if (result == NC_NOERR) {
+                EXPECT_TRUE(std::strcmp(contributors[0], "first") == 0 && std::strcmp(contributors[1], "second") == 0,
+                            "string vector attribute values");
+                nc_free_string(2, contributors);
+            }
+        }
 
         // t2m CF attributes.
         int t2m_id = -1;
@@ -170,6 +191,17 @@ int main() {
             EXPECT_TRUE(read_text_att(ncid, t2m_id, "units") == "K", "t2m:units");
             EXPECT_TRUE(read_text_att(ncid, t2m_id, "standard_name") == "air_temperature", "t2m:standard_name");
             EXPECT_TRUE(read_text_att(ncid, t2m_id, "long_name") == "2 metre temperature", "t2m:long_name");
+            EXPECT_TRUE(read_text_att(ncid, t2m_id, "custom_label") == "fire-data", "arbitrary variable attribute");
+            long long custom_count = 0;
+            EXPECT_TRUE(nc_get_att_longlong(ncid, t2m_id, "custom_count", &custom_count) == NC_NOERR && custom_count == 7,
+                        "arbitrary integer attribute");
+            signed char flags[3]{};
+            nc_type flag_type = NC_NAT;
+            size_t flag_count = 0;
+            EXPECT_TRUE(nc_inq_att(ncid, t2m_id, "flag_values", &flag_type, &flag_count) == NC_NOERR && flag_type == NC_BYTE && flag_count == 3,
+                        "signed byte flag metadata");
+            EXPECT_TRUE(nc_get_att_schar(ncid, t2m_id, "flag_values", flags) == NC_NOERR && flags[0] == -1 && flags[1] == 0 && flags[2] == 1,
+                        "signed byte flag values");
 
             // _FillValue should be a float (variable's type), value -9999.
             nc_type att_type;

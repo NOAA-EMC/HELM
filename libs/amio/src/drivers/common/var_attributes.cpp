@@ -7,10 +7,16 @@
 #include "drivers/common/var_attributes.hpp"
 
 #include <cctype>
+#include <charconv>
+#include <cerrno>
+#include <cmath>
 #include <conf/config.hpp>
 #include <conf/value.hpp>
 #include <cstdlib>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace amio::detail {
 
@@ -41,6 +47,7 @@ AttrValue parse_attr_value(const std::string &raw) {
     }
 
     if (end != nullptr && *end == '\0' && end != begin) {
+        if (errno == ERANGE) throw std::runtime_error("numeric attribute out of range: " + raw);
         v.is_numeric = true;
         v.number = d;
         // Integer iff no decimal point / exponent appears in the text.
@@ -51,6 +58,97 @@ AttrValue parse_attr_value(const std::string &raw) {
 }
 
 namespace {
+
+template <typename T>
+T parse_typed_number(const conf::Value &value) {
+    if (value.kind() != conf::Node_Kind::Scalar) throw std::runtime_error("typed attribute elements must be scalars");
+    const std::string text = value.as_string();
+    if constexpr (std::is_integral_v<T>) {
+        using Wide = std::conditional_t<std::is_signed_v<T>, std::int64_t, std::uint64_t>;
+        Wide n{};
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), n);
+        if (result.ec != std::errc{} || result.ptr != text.data() + text.size() ||
+            n < static_cast<Wide>(std::numeric_limits<T>::min()) || n > static_cast<Wide>(std::numeric_limits<T>::max()))
+            throw std::runtime_error("invalid or out-of-range typed integer attribute: " + text);
+        return static_cast<T>(n);
+    } else {
+        char *end = nullptr;
+        errno = 0;
+        const double n = std::strtod(text.c_str(), &end);
+        if (end == text.c_str() || *end != '\0' || errno == ERANGE ||
+            (std::isfinite(n) && std::abs(n) > std::numeric_limits<T>::max()))
+            throw std::runtime_error("invalid or out-of-range typed floating attribute: " + text);
+        const auto converted = static_cast<T>(n);
+        if (n != 0 && converted == 0) throw std::runtime_error("typed floating attribute underflows: " + text);
+        return converted;
+    }
+}
+
+template <typename T>
+std::vector<T> parse_typed_numbers(const conf::Value &value, bool sequence) {
+    std::vector<T> values;
+    if (sequence) {
+        if (value.kind() != conf::Node_Kind::Sequence) throw std::runtime_error("typed attribute values must be a sequence");
+        values.reserve(value.size());
+        for (std::size_t i = 0; i < value.size(); ++i) values.push_back(parse_typed_number<T>(value[i]));
+    } else {
+        values.push_back(parse_typed_number<T>(value));
+    }
+    return values;
+}
+
+AttrValue parse_attribute(const conf::Value &node, const std::string &name, bool variable) {
+    if (node.kind() == conf::Node_Kind::Scalar) {
+        if (variable && name == "units") {
+            AttrValue value;
+            value.text = node.as_string();
+            return value;
+        }
+        return parse_attr_value(node.as_string());
+    }
+    if (node.kind() != conf::Node_Kind::Map) throw std::runtime_error("attribute '" + name + "' must be a scalar or typed map");
+    for (const auto &key : node.keys()) {
+        if (key != "type" && key != "value" && key != "values") throw std::runtime_error("unknown typed attribute field: " + key);
+    }
+    const auto type_node = node["type"];
+    const auto scalar = node["value"];
+    const auto vector = node["values"];
+    if (type_node.kind() != conf::Node_Kind::Scalar || scalar.is_defined() == vector.is_defined())
+        throw std::runtime_error("typed attribute '" + name + "' requires type and exactly one of value or values");
+    const std::string type = type_node.as_string();
+    const bool sequence = vector.is_defined();
+    const auto value = sequence ? vector : scalar;
+    AttrValue out;
+    if (type == "text") {
+        if (sequence || value.kind() != conf::Node_Kind::Scalar) throw std::runtime_error("text attribute requires a scalar value");
+        out.typed = value.as_string();
+    } else if (type == "string") {
+        std::vector<std::string> strings;
+        if (sequence) {
+            if (value.kind() != conf::Node_Kind::Sequence) throw std::runtime_error("string attribute values must be a sequence");
+            strings.reserve(value.size());
+            for (std::size_t i = 0; i < value.size(); ++i) {
+                if (value[i].kind() != conf::Node_Kind::Scalar) throw std::runtime_error("string attribute elements must be scalars");
+                strings.push_back(value[i].as_string());
+            }
+        } else {
+            if (value.kind() != conf::Node_Kind::Scalar) throw std::runtime_error("string attribute value must be a scalar");
+            strings.push_back(value.as_string());
+        }
+        out.typed = std::move(strings);
+    } else if (type == "i8") out.typed = parse_typed_numbers<std::int8_t>(value, sequence);
+    else if (type == "i16") out.typed = parse_typed_numbers<std::int16_t>(value, sequence);
+    else if (type == "i32") out.typed = parse_typed_numbers<std::int32_t>(value, sequence);
+    else if (type == "i64") out.typed = parse_typed_numbers<std::int64_t>(value, sequence);
+    else if (type == "u8") out.typed = parse_typed_numbers<std::uint8_t>(value, sequence);
+    else if (type == "u16") out.typed = parse_typed_numbers<std::uint16_t>(value, sequence);
+    else if (type == "u32") out.typed = parse_typed_numbers<std::uint32_t>(value, sequence);
+    else if (type == "u64") out.typed = parse_typed_numbers<std::uint64_t>(value, sequence);
+    else if (type == "f32") out.typed = parse_typed_numbers<float>(value, sequence);
+    else if (type == "f64") out.typed = parse_typed_numbers<double>(value, sequence);
+    else throw std::runtime_error("unsupported typed attribute type: " + type);
+    return out;
+}
 
 // Detect a UGRID role in a variable's attribute set.
 bool has_ugrid_role(const VarAttributes &attrs) {
@@ -67,35 +165,13 @@ bool has_ugrid_role(const VarAttributes &attrs) {
 DatasetAttributes parse_dataset_attributes(const conf::Config &config) {
     DatasetAttributes out;
 
-    // Global extra attributes: read known attribute keys under
-    // "global_attributes.*".  CONF doesn't expose keys() iteration
-    // over a sub-map directly, so we check for commonly used global
-    // attribute keys.  If the manifest uses a flat structure, we can
-    // read them by dotted path.
-    //
-    // For a fully dynamic approach, the attribute parsing would need
-    // CONF's Value/node iteration API.  For now, we attempt to read
-    // common CF global attributes via try_string.
     if (config.has("global_attributes")) {
-        // Read known global attribute keys that CF mandates or commonly uses.
-        static const char *known_global_keys[] = {
-            "title", "institution", "source", "history", "references", "comment", "Conventions", "contact", "project",
-            // ACDD global attributes
-            "keywords", "summary", "acknowledgement", "id", "license", "creator_name", "creator_url", "creator_email", "publisher_name",
-            "publisher_url", "publisher_email", "geospatial_bounds", "geospatial_lat_min", "geospatial_lat_max", "geospatial_lon_min",
-            "geospatial_lon_max", "geospatial_vertical_min", "geospatial_vertical_max", "geospatial_vertical_positive", "geospatial_bounds_crs",
-            "geospatial_bounds_vertical_crs", "naming_authority", "project", "processing_level", "standard_name_vocabulary", "time_coverage_start",
-            "time_coverage_end", "time_coverage_duration", "time_coverage_resolution", "date_created", "date_modified", "date_metadata_modified",
-            // NCEI template attributes
-            "cdm_data_type", "featureType", "ncei_template_version", "uuid",
-            // Used by CECE's standalone writer
-            "gridspec_file"};
-        for (const char *key : known_global_keys) {
-            std::string dotted = std::string("global_attributes.") + key;
-            auto val = config.try_string(dotted);
-            if (val.has_value()) {
-                out.global.set(key, parse_attr_value(*val));
-            }
+        const auto globals = config.at("global_attributes");
+        if (globals.kind() != conf::Node_Kind::Map) {
+            throw std::runtime_error("global_attributes must be a map");
+        }
+        for (const auto &key : globals.keys()) {
+            out.global.set(key, parse_attribute(globals[key], key, false));
         }
     }
 
@@ -104,43 +180,25 @@ DatasetAttributes parse_dataset_attributes(const conf::Config &config) {
     // are the variable names. A `variable_names` string list is also honoured
     // when present, so a manifest that cannot be introspected as a map still
     // works.
+    const auto variables = config.has("variables") ? config.at("variables") : conf::Value(nullptr);
+    const bool variable_map = variables.kind() == conf::Node_Kind::Map;
     std::vector<std::string> var_names;
-    if (config.is_map("variables")) {
-        var_names = config.at("variables").keys();
+    if (variable_map) {
+        var_names = variables.keys();
     } else if (config.has("variable_names")) {
-        try {
-            var_names = config.get_string_list("variable_names");
-        } catch (...) {
-            // Malformed block -- ignore; per-variable map stays empty.
-        }
+        var_names = config.get_string_list("variable_names");
     }
 
     for (const std::string &var_name : var_names) {
         std::string prefix = "variables." + var_name + ".attributes";
-        if (!config.has(prefix)) {
-            continue;
-        }
+        const auto attributes = variable_map ? variables[var_name]["attributes"] : (config.has(prefix) ? config.at(prefix) : conf::Value(nullptr));
+        if (!attributes.is_defined()) continue;
         VarAttributes attrs;
-        // Read known CF/UGRID per-variable attribute keys.
-        static const char *known_var_keys[] = {
-            "units",    "long_name",          "standard_name",        "_FillValue", "coordinates", "cell_methods", "cf_role",     "mesh",
-            "location", "topology_dimension", "scale_factor",         "add_offset", "valid_min",   "valid_max",    "valid_range", "bounds",
-            "axis",     "grid_mapping",       "coverage_content_type"};
-        for (const char *key : known_var_keys) {
-            std::string dotted = prefix + "." + key;
-            auto val = config.try_string(dotted);
-            if (val.has_value()) {
-                if (std::string(key) == "units") {
-                    // CF units are text, including the dimensionless unit "1".
-                    AttrValue units;
-                    units.text = *val;
-                    units.is_numeric = false;
-                    units.is_integer = false;
-                    attrs.set(key, units);
-                } else {
-                    attrs.set(key, parse_attr_value(*val));
-                }
-            }
+        if (attributes.kind() != conf::Node_Kind::Map) {
+            throw std::runtime_error(prefix + " must be a map");
+        }
+        for (const auto &key : attributes.keys()) {
+            attrs.set(key, parse_attribute(attributes[key], key, true));
         }
         if (has_ugrid_role(attrs)) {
             out.uses_ugrid = true;

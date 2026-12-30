@@ -317,7 +317,7 @@ void PrefetchQueue::sync_fetch(std::int64_t timestep, const amio_bbox_t *bbox) {
     //
     // The payload byte count is element_size(dtype) * product(extents)
     // (Req 4.3).  When the variable info is empty or carries an
-    // unknown dtype / zero-or-absent extents (rank 0), the size cannot
+    // unknown dtype / zero-or-absent extents, the size cannot
     // be derived; fall back to the pool's per-buffer capacity so the
     // acquire stays safe and the read path keeps working (the previous
     // behavior).
@@ -325,7 +325,7 @@ void PrefetchQueue::sync_fetch(std::int64_t timestep, const amio_bbox_t *bbox) {
     if (pool_) {
         std::size_t payload_bytes = 0;
         const std::size_t elem = element_size(info_.dtype);
-        if (elem > 0 && info_.shape.rank > 0) {
+        if (elem > 0 && info_.shape.rank >= 0) {
             std::size_t product = 1;
             bool valid = true;
             for (int d = 0; d < info_.shape.rank && d < AMIO_MAX_RANK; ++d) {

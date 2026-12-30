@@ -156,6 +156,40 @@ codec:
 See [Configuration Guide](docs/site/user-guide/configuration.md) for the full
 schema and per-backend options.
 
+Global and variable attribute maps accept arbitrary names. Untyped scalar
+values retain the existing numeric detection (except variable `units`, which
+is text). For exact types, use `type` and either `value` or `values`:
+
+```yaml
+global_attributes:
+  provenance: {type: text, value: "0012"}
+  product_version: {type: i32, value: 4}
+variables:
+  fire:
+    attributes:
+      flag_values: {type: i8, values: [-1, 0, 1]}
+      _FillValue: {type: f32, value: -9999}
+```
+
+Types are `text` (NetCDF character text), `string` (NetCDF strings), `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`,
+`u64`, `f32`, and `f64`. Typed attributes are supported by the NetCDF and
+NCZarr writers; TensorStore Zarr rejects them because JSON cannot preserve
+their stored types. NetCDF classic-model type restrictions still apply.
+
+On NetCDF reads, `amio_get_variable_rank`, `amio_get_variable_dimension`,
+and `amio_get_dimension_length` expose original ordered dimensions, including
+time. `amio_get_attribute_info` reports the stored type and element count
+before a value is read. For legacy `amio_write`/`amio_read`, NetCDF scalar
+variables use an `amio_shape_t` with rank zero and zeroed extents and strides.
+Set `serial_io: true` in a NetCDF manifest for independent rank-local
+opens, reads, and writes. Each writer must use a distinct path or otherwise
+ensure exclusive access to its file. NetCDF datasets can also be opened
+without initializing MPI.
+
+`amio_stream_file` reads a local file as bounded byte chunks, independently
+of MPI and dataset handles. It is suitable for checksums and text documents;
+the callback must consume or copy each borrowed chunk before returning.
+
 ## Public API Surface
 
 | Function | Purpose |

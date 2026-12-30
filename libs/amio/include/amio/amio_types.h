@@ -33,9 +33,8 @@ extern "C" {
  * @def AMIO_MAX_RANK
  * @brief Maximum supported rank for any AMIO Memory_View shape descriptor.
  *
- * Anchored by R2.1 ("a shape descriptor of 1 to 7 dimensions") and
- * fixed for the library lifetime. Hosts MUST NOT pass `rank > 7`
- * or `rank < 1`; doing so yields AMIO_ERR_INVALID_INPUT (R2.10).
+ * The maximum is fixed for the library lifetime. Hosts MUST NOT pass `rank > 7`
+ * or `rank < 0`. Rank zero is supported for whole-variable NetCDF scalars.
  */
 #define AMIO_MAX_RANK 7
 
@@ -69,12 +68,28 @@ typedef enum amio_dtype_e {
     /* Extension space reserved; do not renumber existing tags. */
 } amio_dtype_t;
 
+/** Stored attribute type. Numeric tags match amio_dtype_t; text tags are distinct. */
+typedef enum amio_stored_attribute_type_e {
+    AMIO_ATTR_F32 = AMIO_DTYPE_F32,
+    AMIO_ATTR_F64 = AMIO_DTYPE_F64,
+    AMIO_ATTR_I8 = AMIO_DTYPE_I8,
+    AMIO_ATTR_I16 = AMIO_DTYPE_I16,
+    AMIO_ATTR_I32 = AMIO_DTYPE_I32,
+    AMIO_ATTR_I64 = AMIO_DTYPE_I64,
+    AMIO_ATTR_U8 = AMIO_DTYPE_U8,
+    AMIO_ATTR_U16 = AMIO_DTYPE_U16,
+    AMIO_ATTR_U32 = AMIO_DTYPE_U32,
+    AMIO_ATTR_U64 = AMIO_DTYPE_U64,
+    AMIO_ATTR_TEXT = 10,
+    AMIO_ATTR_STRING = 11
+} amio_stored_attribute_type_t;
+
 /**
  * @struct amio_shape_s
  * @brief N-dimensional shape descriptor for Memory_View payloads.
  *
  * @var amio_shape_s::rank
- *   Number of valid leading entries in extents/strides, in [1, AMIO_MAX_RANK].
+ *   Number of valid leading entries in extents/strides, in [0, AMIO_MAX_RANK].
  *   Values outside this range are rejected with AMIO_ERR_INVALID_INPUT (R2.10).
  *
  * @var amio_shape_s::extents
@@ -91,7 +106,7 @@ typedef enum amio_dtype_e {
  * and is bounded by the AMIO manifest's per-buffer capacity (1 byte to 1 GiB).
  */
 typedef struct amio_shape_s {
-    int32_t rank;                   /**< Number of dimensions [1, AMIO_MAX_RANK] */
+    int32_t rank;                   /**< Number of dimensions [0, AMIO_MAX_RANK] */
     int64_t extents[AMIO_MAX_RANK]; /**< Per-dimension size in elements */
     int64_t strides[AMIO_MAX_RANK]; /**< Per-dimension stride in elements (0 = contiguous) */
 } amio_shape_t;

@@ -877,11 +877,12 @@ static void test_validate_standalone() {
 
 static void test_valid_codecs() {
     const auto &codecs = ConfigLoader::valid_codecs();
-    assert(codecs.size() == 4);
+    assert(codecs.size() == 5);
     assert(codecs[0] == "blosc");
     assert(codecs[1] == "zstandard");
     assert(codecs[2] == "libaec");
     assert(codecs[3] == "lossless_jpeg2000");
+    assert(codecs[4] == "deflate");
 
     std::cout << "  PASS: test_valid_codecs\n";
 }

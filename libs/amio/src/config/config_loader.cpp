@@ -186,7 +186,7 @@ void write_rank_list(std::ostringstream &out, std::string_view name, const std::
 // ===================================================================
 
 const std::vector<std::string> &ConfigLoader::valid_codecs() {
-    static const std::vector<std::string> codecs = {"blosc", "zstandard", "libaec", "lossless_jpeg2000"};
+    static const std::vector<std::string> codecs = {"blosc", "zstandard", "libaec", "lossless_jpeg2000", "deflate"};
     return codecs;
 }
 

@@ -109,7 +109,7 @@ struct BackpressureCfg {
 // CodecConfig -- lossless codec settings.
 struct CodecConfig {
     // The allow-list of lossless codecs permitted for this manifest.
-    // Valid entries: "blosc", "zstandard", "libaec", "lossless_jpeg2000"
+    // Valid entries: "blosc", "zstandard", "libaec", "lossless_jpeg2000", "deflate"
     std::vector<std::string> lossless_allow_list;
 
     // The active codec selection (must be on the allow-list).

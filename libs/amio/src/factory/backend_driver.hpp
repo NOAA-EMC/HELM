@@ -184,6 +184,16 @@ struct VariableInfo {
     std::int64_t total_timesteps = 1;
 };
 
+struct DimensionInfo {
+    std::string name;
+    std::int64_t length = 0;
+};
+
+struct AttributeInfo {
+    amio_stored_attribute_type_t type;
+    std::size_t count;
+};
+
 /** Highest evidence level reached by one named capability. */
 enum class CapabilityLevel : std::uint8_t { Unsupported, Compiled, EnvironmentValidated, DestinationCertified };
 
@@ -241,6 +251,10 @@ class Backend_Driver {
      * @note This reports a driver capability, not MPI availability or thread safety.
      */
     virtual bool supports_region_writes() const noexcept {
+        return false;
+    }
+
+    virtual bool supports_scalar_variables() const noexcept {
         return false;
     }
 
@@ -331,6 +345,19 @@ class Backend_Driver {
     // non-numeric, the driver is not open for reading, or the backend cannot
     // provide attributes.  Default: unsupported (nullopt).
     virtual std::optional<double> get_numeric_attribute([[maybe_unused]] const std::string &var_name, [[maybe_unused]] const std::string &attr_name) {
+        return std::nullopt;
+    }
+
+    virtual std::optional<DimensionInfo> get_dimension([[maybe_unused]] const std::string &name) {
+        return std::nullopt;
+    }
+
+    virtual std::optional<std::vector<DimensionInfo>> get_variable_dimensions([[maybe_unused]] const std::string &name) {
+        return std::nullopt;
+    }
+
+    virtual std::optional<AttributeInfo> get_attribute_info([[maybe_unused]] const std::string &var_name,
+                                                            [[maybe_unused]] const std::string &attr_name) {
         return std::nullopt;
     }
 
